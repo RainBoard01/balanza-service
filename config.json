@@ -1,0 +1,26 @@
+{
+  "serial": {
+    "port": "COM1",
+    "baudRate": 9600,
+    "dataBits": 8,
+    "parity": "none",
+    "stopBits": 1
+  },
+  "server": {
+    "port": 3333,
+    "host": "127.0.0.1"
+  },
+  "websocket": {
+    "enabled": true,
+    "heartbeatInterval": 30000
+  },
+  "parser": {
+    "pattern": "ST,GS,\\s*([\\d.]+)KG",
+    "unit": "kg"
+  },
+  "logging": {
+    "enabled": true,
+    "level": "info",
+    "file": "logs/balanza.log"
+  }
+}
