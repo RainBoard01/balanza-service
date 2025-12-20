@@ -16,6 +16,10 @@ on:
 env:
    NODE_VERSION: '20.10.0'
 
+# Permisos necesarios para subir archivos al release
+permissions:
+   contents: write
+
 jobs:
    build:
       name: Build Installer
