@@ -14,10 +14,7 @@
     "enabled": true,
     "heartbeatInterval": 30000
   },
-  "parser": {
-    "pattern": "ST,GS,\\s*([\\d.]+)KG",
-    "unit": "kg"
-  },
+  "parser": {},
   "logging": {
     "enabled": true,
     "level": "info",

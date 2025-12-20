@@ -184,6 +184,8 @@ El servicio soporta múltiples formatos de datos provenientes de la balanza:
 
 `KG`, `G`, `LB`, `OZ`, `T`, `TON`, `MG`, `GR`
 
+**Nota importante:** La unidad se detecta **automáticamente** del stream de la balanza. No se puede ni debe configurarse manualmente, ya que cada lectura puede venir en diferentes unidades según la configuración de la balanza física.
+
 ### Formato de Stream
 
 Formato principal: `STATUS,TYPE,VALUE UNIT`

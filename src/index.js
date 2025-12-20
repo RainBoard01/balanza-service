@@ -49,8 +49,8 @@ function loadConfig() {
 			heartbeatInterval: 30000, // 30 segundos
 		},
 		parser: {
-			pattern: 'ST,GS,\\s*([\\d.]+)KG',
-			unit: 'kg',
+			// Nota: El patrón es opcional, el parser tiene patrones por defecto
+			// La unidad siempre se detecta automáticamente del stream (KG, G, LB, OZ, etc.)
 		},
 		logging: { enabled: true },
 	};
@@ -63,9 +63,15 @@ const parser = new WeightParser(config.parser);
 // Estado actual del peso
 let currentWeight = {
 	value: null,
-	unit: config.parser.unit,
+	unit: null, // La unidad se detecta automáticamente del stream
 	raw: null,
 	stable: false,
+	valid: false,
+	status: null,
+	statusInfo: null,
+	type: null,
+	typeInfo: null,
+	error: null,
 	timestamp: null,
 };
 
@@ -266,11 +272,17 @@ serialReader.on('data', rawLine => {
 			unit: parsed.unit,
 			raw: rawLine,
 			stable: parsed.stable,
+			valid: parsed.valid,
+			status: parsed.status,
+			statusInfo: parsed.statusInfo,
+			type: parsed.type,
+			typeInfo: parsed.typeInfo,
+			error: parsed.error,
 			timestamp: new Date().toISOString(),
 		};
 
 		logger.debug(
-			`Peso: ${parsed.value} ${parsed.unit} (estable: ${parsed.stable})`
+			`[${parsed.status}][${parsed.type}] ${parsed.value} ${parsed.unit} | Stable:${parsed.stable} Valid:${parsed.valid}${parsed.error ? ` Error:${parsed.error}` : ''}`
 		);
 
 		// Broadcast peso a todos los clientes WebSocket

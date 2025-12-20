@@ -63,6 +63,8 @@ class WeightParser {
 					'i'
 			  );
 
+		// Unidad por defecto (solo como fallback si no se puede detectar del stream)
+		// Normalmente la unidad siempre se extrae del stream de la balanza
 		this.unit = config.unit || 'kg';
 
 		// Patrones alternativos para diferentes formatos de balanza
