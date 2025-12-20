@@ -1,28 +1,30 @@
 {
-  "name": "balanza-service",
-  "version": "1.0.0",
-  "description": "Servicio de Windows para lectura de balanza por puerto serial y exposición vía WebSocket",
-  "main": "src/index.js",
-  "scripts": {
-    "start": "node src/index.js",
-    "dev": "node --watch src/index.js",
-    "install-service": "node scripts/install-service.js",
-    "uninstall-service": "node scripts/uninstall-service.js",
-    "list-ports": "node scripts/list-ports.js",
-    "test-connection": "node scripts/test-connection.js"
-  },
-  "keywords": [
-    "serial",
-    "balanza",
-    "scale",
-    "windows-service",
-    "websocket"
-  ],
-  "author": "Dipromar",
-  "license": "MIT",
-  "dependencies": {
-    "serialport": "^12.0.0",
-    "ws": "^8.16.0",
-    "node-windows": "^1.0.0-beta.8"
-  }
+	"name": "balanza-service",
+	"version": "1.0.1",
+	"description": "Servicio de Windows para lectura de balanza por puerto serial y exposición vía WebSocket",
+	"main": "src/index.js",
+	"scripts": {
+		"start": "node src/index.js",
+		"dev": "node --watch src/index.js",
+		"install-service": "node scripts/install-service.js",
+		"uninstall-service": "node scripts/uninstall-service.js",
+		"list-ports": "node scripts/list-ports.js",
+		"test-connection": "node scripts/test-connection.js",
+		"test-parser": "node scripts/test-parser.js",
+		"test-wizard": "node scripts/test-config-wizard.js"
+	},
+	"keywords": [
+		"serial",
+		"balanza",
+		"scale",
+		"windows-service",
+		"websocket"
+	],
+	"author": "Dipromar",
+	"license": "MIT",
+	"dependencies": {
+		"serialport": "^12.0.0",
+		"ws": "^8.16.0",
+		"node-windows": "^1.0.0-beta.8"
+	}
 }

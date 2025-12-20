@@ -16,7 +16,7 @@ Servicio de Windows para lectura de balanza por puerto serial (COM) y exposició
 
 ### Opción 1: Instalador
 
-1. Descargar `BalanzaService-Setup-1.0.0.exe`
+1. Descargar `BalanzaService-Setup-1.0.1.exe`
 2. Ejecutar como **Administrador**
 3. Seguir el wizard de instalación
 4. El servicio se iniciará automáticamente
@@ -43,7 +43,20 @@ El servicio expone un **WebSocket** en `ws://127.0.0.1:3333` para comunicación 
 { "type": "status", "data": { "connected": true, "port": "COM1", "baudRate": 9600, "error": null } }
 
 // Peso actualizado (cada lectura)
-{ "type": "weight", "data": { "value": 12.345, "unit": "kg", "stable": true, "timestamp": "..." } }
+{
+  "type": "weight",
+  "data": {
+    "value": 12.345,
+    "unit": "kg",
+    "stable": true,
+    "valid": true,
+    "status": "ST",
+    "statusInfo": { "name": "Stable", "description": "Peso OK, estable" },
+    "type": "GS",
+    "typeInfo": { "name": "Gross", "description": "Peso bruto" },
+    "timestamp": "..."
+  }
+}
 
 // Heartbeat (cada 30s)
 { "type": "ping", "data": { "timestamp": 1702999999999 } }
@@ -145,6 +158,47 @@ El servicio también expone endpoints HTTP para diagnóstico:
 | `GET /health` | Estado del servicio |
 | `GET /status` | Estado detallado    |
 | `GET /peso`   | Peso actual         |
+
+## Formato de Datos de Balanza
+
+El servicio soporta múltiples formatos de datos provenientes de la balanza:
+
+### Códigos de Estado
+
+| Código | Significado | ¿Válido? | Descripción                        |
+| ------ | ----------- | -------- | ---------------------------------- |
+| `ST`   | Stable      | ✅       | Peso estable, listo para usar      |
+| `US`   | Unstable    | ✅       | Peso válido pero aún moviéndose    |
+| `OL`   | Overload    | ❌       | Sobrecarga, fuera de rango máximo  |
+| `UL`   | Underload   | ❌       | Por debajo de rango, posible error |
+
+### Tipos de Peso
+
+| Código | Significado | Descripción |
+| ------ | ----------- | ----------- |
+| `GS`   | Gross       | Peso bruto  |
+| `NT`   | Net         | Peso neto   |
+| `TR`   | Tare        | Tara        |
+
+### Unidades Soportadas
+
+`KG`, `G`, `LB`, `OZ`, `T`, `TON`, `MG`, `GR`
+
+### Formato de Stream
+
+Formato principal: `STATUS,TYPE,VALUE UNIT`
+
+```
+ST,GS,    0.500KG   → Estable, bruto, 0.5 kg
+US,NT,   12.345KG   → Inestable, neto, 12.345 kg
+OL,GS,    0.000KG   → Sobrecarga detectada
+UL,GS,   -0.001KG   → Underload (error de sensor)
+ST,TR,    2.500KG   → Tara estable de 2.5 kg
+```
+
+El parser también soporta formatos simplificados y otras variantes.
+
+**Ver documentación completa**: [`WEIGHT_PARSER_REFERENCE.md`](./docs/WEIGHT_PARSER_REFERENCE.md)
 
 ## Configuración
 
