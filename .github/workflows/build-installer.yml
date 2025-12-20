@@ -1,0 +1,145 @@
+name: Build Windows Installer
+
+on:
+   # Ejecutar cuando se crea un release
+   release:
+      types: [published]
+
+   # También permitir ejecución manual
+   workflow_dispatch:
+      inputs:
+         version:
+            description: 'Version number (e.g., 1.0.0)'
+            required: false
+            default: '1.0.0'
+
+env:
+   NODE_VERSION: '20.10.0'
+   NSSM_VERSION: '2.24'
+
+jobs:
+   build:
+      name: Build Installer
+      runs-on: windows-latest
+
+      steps:
+         - name: Checkout code
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version: '20'
+
+         - name: Install dependencies
+           run: npm ci
+           working-directory: ./
+
+         - name: Create build directories
+           run: |
+              New-Item -ItemType Directory -Path "build\staging" -Force
+              New-Item -ItemType Directory -Path "build\staging\app" -Force
+              New-Item -ItemType Directory -Path "build\staging\logs" -Force
+              New-Item -ItemType Directory -Path "dist" -Force
+
+         - name: Download Node.js portable
+           run: |
+              $nodeUrl = "https://nodejs.org/dist/v${{ env.NODE_VERSION }}/node-v${{ env.NODE_VERSION }}-win-x64.zip"
+              Invoke-WebRequest -Uri $nodeUrl -OutFile "node.zip"
+              Expand-Archive -Path "node.zip" -DestinationPath "."
+              Move-Item "node-v${{ env.NODE_VERSION }}-win-x64\node.exe" "build\staging\node.exe"
+              Remove-Item -Recurse "node-v${{ env.NODE_VERSION }}-win-x64"
+              Remove-Item "node.zip"
+
+         - name: Download NSSM
+           run: |
+              $nssmUrl = "https://nssm.cc/release/nssm-${{ env.NSSM_VERSION }}.zip"
+              Invoke-WebRequest -Uri $nssmUrl -OutFile "nssm.zip"
+              Expand-Archive -Path "nssm.zip" -DestinationPath "."
+              Move-Item "nssm-${{ env.NSSM_VERSION }}\win64\nssm.exe" "build\staging\nssm.exe"
+              Remove-Item -Recurse "nssm-${{ env.NSSM_VERSION }}"
+              Remove-Item "nssm.zip"
+
+         - name: Copy application files
+           run: |
+              Copy-Item -Recurse "src" "build\staging\app\src"
+              Copy-Item -Recurse "node_modules" "build\staging\app\node_modules"
+              Copy-Item "package.json" "build\staging\app\package.json"
+              Copy-Item "config.json" "build\staging\app\config.json"
+
+         - name: Create auxiliary scripts
+           run: |
+              # ver-logs.cmd
+              @"
+              @echo off
+              cd /d "%~dp0"
+              if exist logs\service.log (
+                  notepad logs\service.log
+              ) else (
+                  echo No hay logs disponibles aun.
+                  pause
+              )
+              "@ | Out-File -FilePath "build\staging\ver-logs.cmd" -Encoding ASCII
+
+              # reiniciar-servicio.cmd
+              @"
+              @echo off
+              echo Reiniciando Balanza Service...
+              net stop BalanzaService
+              timeout /t 2 /nobreak > nul
+              net start BalanzaService
+              echo.
+              echo Servicio reiniciado.
+              pause
+              "@ | Out-File -FilePath "build\staging\reiniciar-servicio.cmd" -Encoding ASCII
+
+              # test-manual.cmd
+              @"
+              @echo off
+              cd /d "%~dp0"
+              echo Ejecutando Balanza Service en modo test...
+              echo Presiona Ctrl+C para detener.
+              echo.
+              node.exe app\src\index.js
+              pause
+              "@ | Out-File -FilePath "build\staging\test-manual.cmd" -Encoding ASCII
+
+         - name: Copy config wizard
+           run: |
+              if (Test-Path "build\config-wizard.html") {
+                Copy-Item "build\config-wizard.html" "build\staging\config-wizard.html"
+              }
+
+         - name: Update version in installer script
+           if: github.event_name == 'release'
+           run: |
+              $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+              $content = Get-Content "build\installer.iss" -Raw
+              $content = $content -replace '#define MyAppVersion "1.0.0"', "#define MyAppVersion `"$version`""
+              Set-Content "build\installer.iss" -Value $content
+
+         - name: Compile Inno Setup installer
+           uses: Minionguyjpro/Inno-Setup-Action@v1.2.4
+           with:
+              path: build/installer.iss
+              options: /O+
+
+         - name: List output files
+           run: |
+              Write-Host "=== Contents of dist folder ==="
+              Get-ChildItem -Path "dist" -Recurse | ForEach-Object { Write-Host $_.FullName }
+
+         - name: Upload installer artifact
+           uses: actions/upload-artifact@v4
+           with:
+              name: BalanzaService-Installer
+              path: dist/*.exe
+              retention-days: 30
+
+         - name: Upload installer to release
+           if: github.event_name == 'release'
+           uses: softprops/action-gh-release@v1
+           with:
+              files: dist/*.exe
+           env:
+              GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -237,11 +237,38 @@ BalanzaService-Setup-1.0.0.exe (~30MB)
 
 ### Qué hace el instalador
 
-1. Copia archivos a `C:\Program Files\BalanzaService`
+1. Copia archivos a `C:\BalanzaService`
 2. Registra `BalanzaService` como servicio de Windows
 3. Configura inicio automático con Windows
 4. Redirige logs a `logs/service.log`
 5. Crea accesos directos en el menú de inicio
+
+---
+
+## GitHub Actions (CI/CD)
+
+El proyecto incluye un workflow de GitHub Actions que genera automáticamente el instalador cuando se crea un release.
+
+### Uso automático
+
+1. Crear un nuevo Release en GitHub (ej: `v1.0.0`)
+2. El workflow se ejecuta automáticamente
+3. El instalador `.exe` se adjunta al release
+
+### Uso manual
+
+También puedes ejecutar el workflow manualmente desde la pestaña "Actions" en GitHub.
+
+### Archivo del workflow
+
+`.github/workflows/build-installer.yml`
+
+El workflow:
+
+-  Descarga Node.js portable y NSSM
+-  Copia la aplicación y dependencias
+-  Compila el instalador con Inno Setup
+-  Sube el `.exe` como artifact y al release
 
 ---
 
