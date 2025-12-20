@@ -16,6 +16,9 @@ class SerialReader extends EventEmitter {
 		this.reconnectTimer = null;
 		this.reconnectInterval = 5000; // 5 segundos
 		this.isConnecting = false;
+		this.dataTimeout = null;
+		this.dataTimeoutInterval = 3000; // 3 segundos sin datos = balanza apagada
+		this.lastDataReceived = null;
 	}
 
 	async connect() {
@@ -55,6 +58,8 @@ class SerialReader extends EventEmitter {
 			// Eventos del puerto
 			this.port.on('open', () => {
 				this.isConnecting = false;
+				this.lastDataReceived = Date.now();
+				this.startDataTimeout();
 				this.emit('connected');
 			});
 
@@ -74,6 +79,8 @@ class SerialReader extends EventEmitter {
 			// Eventos del parser (datos recibidos)
 			this.parser.on('data', line => {
 				if (line && line.trim()) {
+					this.lastDataReceived = Date.now();
+					this.resetDataTimeout();
 					this.emit('data', line.trim());
 				}
 			});
@@ -99,6 +106,7 @@ class SerialReader extends EventEmitter {
 
 	disconnect() {
 		this.clearReconnectTimer();
+		this.clearDataTimeout();
 
 		if (this.port && this.port.isOpen) {
 			this.port.close(err => {
@@ -133,6 +141,44 @@ class SerialReader extends EventEmitter {
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
+		}
+	}
+
+	/**
+	 * Inicia el monitoreo de timeout de datos
+	 */
+	startDataTimeout() {
+		this.clearDataTimeout();
+
+		this.dataTimeout = setInterval(() => {
+			const now = Date.now();
+			if (
+				this.lastDataReceived &&
+				now - this.lastDataReceived > this.dataTimeoutInterval
+			) {
+				// No se han recibido datos en X segundos
+				this.emit('no_data');
+			}
+		}, 1000); // Verificar cada segundo
+	}
+
+	/**
+	 * Resetea el timeout de datos
+	 */
+	resetDataTimeout() {
+		// Solo resetear si estamos conectados
+		if (this.port && this.port.isOpen && !this.dataTimeout) {
+			this.startDataTimeout();
+		}
+	}
+
+	/**
+	 * Limpia el timeout de datos
+	 */
+	clearDataTimeout() {
+		if (this.dataTimeout) {
+			clearInterval(this.dataTimeout);
+			this.dataTimeout = null;
 		}
 	}
 

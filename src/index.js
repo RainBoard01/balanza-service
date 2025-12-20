@@ -78,6 +78,7 @@ let currentWeight = {
 // Estado de conexión con la balanza
 let connectionStatus = {
 	connected: false,
+	hasData: false,
 	port: config.serial.port,
 	baudRate: config.serial.baudRate,
 	error: null,
@@ -144,6 +145,7 @@ const clients = new Map();
 
 // Heartbeat interval
 let heartbeatInterval = null;
+let statusHeartbeatInterval = null;
 
 wss.on('connection', (ws, req) => {
 	const clientId = `${req.socket.remoteAddress}:${Date.now()}`;
@@ -260,6 +262,24 @@ function startHeartbeat() {
 	}, interval);
 }
 
+// Heartbeat de estado: enviar actualización cada 1 segundo
+function startStatusHeartbeat() {
+	if (statusHeartbeatInterval) {
+		clearInterval(statusHeartbeatInterval);
+	}
+
+	statusHeartbeatInterval = setInterval(() => {
+		// Enviar estado actual a todos los clientes
+		broadcast('connection_status', {
+			connected: connectionStatus.connected,
+			hasData: connectionStatus.hasData !== false,
+			port: connectionStatus.port,
+			lastUpdate: connectionStatus.lastUpdate,
+			error: connectionStatus.error,
+		});
+	}, 1000); // Cada 1 segundo
+}
+
 // Inicializar lector serial
 const serialReader = new SerialReader(config.serial, logger);
 
@@ -267,6 +287,14 @@ serialReader.on('data', rawLine => {
 	const parsed = parser.parse(rawLine);
 
 	if (parsed) {
+		// Actualizar que estamos recibiendo datos
+		if (!connectionStatus.hasData) {
+			connectionStatus.hasData = true;
+			connectionStatus.error = null;
+			connectionStatus.lastUpdate = new Date().toISOString();
+			broadcast('status', connectionStatus);
+		}
+
 		currentWeight = {
 			value: parsed.value,
 			unit: parsed.unit,
@@ -293,6 +321,7 @@ serialReader.on('data', rawLine => {
 serialReader.on('connected', () => {
 	connectionStatus = {
 		connected: true,
+		hasData: true,
 		port: config.serial.port,
 		baudRate: config.serial.baudRate,
 		error: null,
@@ -306,6 +335,7 @@ serialReader.on('connected', () => {
 serialReader.on('disconnected', error => {
 	connectionStatus = {
 		connected: false,
+		hasData: false,
 		port: config.serial.port,
 		baudRate: config.serial.baudRate,
 		error: error?.message || 'Desconectado',
@@ -319,6 +349,7 @@ serialReader.on('disconnected', error => {
 serialReader.on('error', error => {
 	connectionStatus = {
 		connected: false,
+		hasData: false,
 		port: config.serial.port,
 		baudRate: config.serial.baudRate,
 		error: error.message,
@@ -337,6 +368,21 @@ serialReader.on('reconnecting', () => {
 	});
 });
 
+// Evento cuando no llegan datos (balanza apagada)
+serialReader.on('no_data', () => {
+	connectionStatus = {
+		connected: true,
+		hasData: false,
+		port: config.serial.port,
+		baudRate: config.serial.baudRate,
+		error: 'No se reciben datos de la balanza. ¿Está apagada?',
+		lastUpdate: new Date().toISOString(),
+	};
+
+	logger.warn('No se reciben datos de la balanza (posiblemente apagada)');
+	broadcast('status', connectionStatus);
+});
+
 // Iniciar servidor
 server.listen(config.server.port, config.server.host, () => {
 	logger.info(
@@ -348,6 +394,7 @@ server.listen(config.server.port, config.server.host, () => {
 
 	// Iniciar heartbeat
 	startHeartbeat();
+	startStatusHeartbeat();
 
 	// Iniciar lectura serial
 	serialReader.connect();
@@ -363,6 +410,9 @@ async function gracefulShutdown() {
 	// Detener heartbeat
 	if (heartbeatInterval) {
 		clearInterval(heartbeatInterval);
+	}
+	if (statusHeartbeatInterval) {
+		clearInterval(statusHeartbeatInterval);
 	}
 
 	// Notificar a clientes

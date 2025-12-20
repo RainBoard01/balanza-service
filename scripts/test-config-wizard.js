@@ -54,6 +54,7 @@ const testSequences = [
 
 let currentIndex = 0;
 let intervalId = null;
+let statusIntervalId = null;
 
 wss.on('connection', (ws) => {
   console.log('✅ Cliente conectado');
@@ -73,12 +74,29 @@ wss.on('connection', (ws) => {
       type: 'status',
       data: {
         connected: true,
+        hasData: true,
         port: 'COM3',
         baudRate: 9600,
         error: null
       }
     }));
   }, 500);
+  
+  // Iniciar envío periódico de connection_status (cada 1 segundo)
+  statusIntervalId = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        type: 'connection_status',
+        data: {
+          connected: true,
+          hasData: true,
+          port: 'COM3',
+          lastUpdate: new Date().toISOString(),
+          error: null
+        }
+      }));
+    }
+  }, 1000);
   
   // Iniciar envío de datos simulados
   intervalId = setInterval(() => {
@@ -141,6 +159,9 @@ wss.on('connection', (ws) => {
     console.log('❌ Cliente desconectado');
     if (intervalId) {
       clearInterval(intervalId);
+    }
+    if (statusIntervalId) {
+      clearInterval(statusIntervalId);
     }
   });
   

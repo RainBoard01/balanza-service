@@ -1,107 +1,107 @@
 <!DOCTYPE html>
 <html lang="es">
-	<head>
+<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>Balanza Service - Configuración</title>
-		<style>
-			* {
-				box-sizing: border-box;
-				margin: 0;
-				padding: 0;
-			}
+    <title>Balanza Service - Configuración</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
 
-			body {
-				font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
 				background: linear-gradient(
 					135deg,
 					#1a1a2e 0%,
 					#16213e 50%,
 					#0f3460 100%
 				);
-				min-height: 100vh;
-				display: flex;
-				align-items: center;
-				justify-content: center;
-				padding: 20px;
-			}
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
 
-			.container {
-				background: white;
-				border-radius: 16px;
-				box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+        .container {
+            background: white;
+            border-radius: 16px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
 				max-width: 800px;
-				width: 100%;
-				overflow: hidden;
-			}
+            width: 100%;
+            overflow: hidden;
+        }
 
-			.header {
-				background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
-				color: white;
-				padding: 30px;
-				text-align: center;
-			}
+        .header {
+            background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
+            color: white;
+            padding: 30px;
+            text-align: center;
+        }
 
-			.header h1 {
-				font-size: 1.5rem;
-				font-weight: 600;
-				margin-bottom: 8px;
-			}
+        .header h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
 
-			.header p {
-				opacity: 0.8;
-				font-size: 0.9rem;
-			}
+        .header p {
+            opacity: 0.8;
+            font-size: 0.9rem;
+        }
 
-			.content {
-				padding: 30px;
-			}
+        .content {
+            padding: 30px;
+        }
 
-			.status-card {
-				background: #f8f9fa;
-				border-radius: 12px;
-				padding: 20px;
-				margin-bottom: 24px;
-				border-left: 4px solid #28a745;
-			}
+        .status-card {
+            background: #f8f9fa;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 24px;
+            border-left: 4px solid #28a745;
+        }
 
-			.status-card.disconnected {
-				border-left-color: #dc3545;
-			}
+        .status-card.disconnected {
+            border-left-color: #dc3545;
+        }
 
-			.status-card.connecting {
-				border-left-color: #ffc107;
-			}
+        .status-card.connecting {
+            border-left-color: #ffc107;
+        }
 
-			.status-label {
-				font-size: 0.75rem;
-				text-transform: uppercase;
-				letter-spacing: 1px;
-				color: #6c757d;
-				margin-bottom: 4px;
-			}
+        .status-label {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: #6c757d;
+            margin-bottom: 4px;
+        }
 
-			.status-value {
-				font-size: 1.5rem;
-				font-weight: 700;
-				color: #212529;
-			}
+        .status-value {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #212529;
+        }
 
-			.status-value.connected {
-				color: #28a745;
-			}
+        .status-value.connected {
+            color: #28a745;
+        }
 
-			.status-value.disconnected {
-				color: #dc3545;
-			}
+        .status-value.disconnected {
+            color: #dc3545;
+        }
 
-			.weight-display {
-				text-align: center;
-				padding: 20px;
-				background: linear-gradient(135deg, #e8f5e9 0%, #c8e6c9 100%);
-				border-radius: 12px;
-				margin-bottom: 24px;
-			}
+        .weight-display {
+            text-align: center;
+            padding: 20px;
+            background: linear-gradient(135deg, #e8f5e9 0%, #c8e6c9 100%);
+            border-radius: 12px;
+            margin-bottom: 24px;
+        }
 
 			.weight-display.unstable {
 				background: linear-gradient(135deg, #fff3cd 0%, #ffeaa7 100%);
@@ -111,24 +111,24 @@
 				background: linear-gradient(135deg, #f8d7da 0%, #f5c6cb 100%);
 			}
 
-			.weight-value {
-				font-size: 3rem;
-				font-weight: 700;
-				color: #2e7d32;
-				font-family: 'Consolas', 'Monaco', monospace;
-			}
+        .weight-value {
+            font-size: 3rem;
+            font-weight: 700;
+            color: #2e7d32;
+            font-family: 'Consolas', 'Monaco', monospace;
+        }
 
-			.weight-unit {
-				font-size: 1.5rem;
-				color: #558b2f;
-				margin-left: 8px;
-			}
+        .weight-unit {
+            font-size: 1.5rem;
+            color: #558b2f;
+            margin-left: 8px;
+        }
 
-			.weight-status {
-				font-size: 0.85rem;
-				color: #6c757d;
-				margin-top: 8px;
-			}
+        .weight-status {
+            font-size: 0.85rem;
+            color: #6c757d;
+            margin-top: 8px;
+        }
 
 			/* Debug Panel */
 			.debug-panel {
@@ -323,117 +323,117 @@
 				font-weight: 600;
 			}
 
-			.form-group {
-				margin-bottom: 20px;
-			}
+        .form-group {
+            margin-bottom: 20px;
+        }
 
-			label {
-				display: block;
-				font-weight: 600;
-				margin-bottom: 8px;
-				color: #333;
-			}
+        label {
+            display: block;
+            font-weight: 600;
+            margin-bottom: 8px;
+            color: #333;
+        }
 
 			select,
 			input {
-				width: 100%;
-				padding: 12px 16px;
-				border: 2px solid #e0e0e0;
-				border-radius: 8px;
-				font-size: 1rem;
-				transition: border-color 0.2s, box-shadow 0.2s;
-			}
+            width: 100%;
+            padding: 12px 16px;
+            border: 2px solid #e0e0e0;
+            border-radius: 8px;
+            font-size: 1rem;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
 
 			select:focus,
 			input:focus {
-				outline: none;
-				border-color: #0f3460;
-				box-shadow: 0 0 0 3px rgba(15, 52, 96, 0.1);
-			}
+            outline: none;
+            border-color: #0f3460;
+            box-shadow: 0 0 0 3px rgba(15, 52, 96, 0.1);
+        }
 
-			.btn {
-				display: inline-block;
-				padding: 12px 24px;
-				border: none;
-				border-radius: 8px;
-				font-size: 1rem;
-				font-weight: 600;
-				cursor: pointer;
-				transition: all 0.2s;
-			}
+        .btn {
+            display: inline-block;
+            padding: 12px 24px;
+            border: none;
+            border-radius: 8px;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
 
-			.btn-primary {
-				background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
-				color: white;
-				width: 100%;
-			}
+        .btn-primary {
+            background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
+            color: white;
+            width: 100%;
+        }
 
-			.btn-primary:hover {
-				transform: translateY(-2px);
-				box-shadow: 0 4px 12px rgba(15, 52, 96, 0.3);
-			}
+        .btn-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(15, 52, 96, 0.3);
+        }
 
-			.btn-secondary {
-				background: #f8f9fa;
-				color: #333;
-				border: 2px solid #e0e0e0;
-			}
+        .btn-secondary {
+            background: #f8f9fa;
+            color: #333;
+            border: 2px solid #e0e0e0;
+        }
 
-			.btn-group {
-				display: flex;
-				gap: 12px;
-				margin-top: 24px;
-			}
+        .btn-group {
+            display: flex;
+            gap: 12px;
+            margin-top: 24px;
+        }
 
-			.btn-group .btn {
-				flex: 1;
-			}
+        .btn-group .btn {
+            flex: 1;
+        }
 
-			.info-box {
-				background: #e3f2fd;
-				border-radius: 8px;
-				padding: 16px;
-				margin-top: 20px;
-				font-size: 0.9rem;
-				color: #1565c0;
-			}
+        .info-box {
+            background: #e3f2fd;
+            border-radius: 8px;
+            padding: 16px;
+            margin-top: 20px;
+            font-size: 0.9rem;
+            color: #1565c0;
+        }
 
-			.info-box code {
-				background: rgba(0, 0, 0, 0.1);
-				padding: 2px 6px;
-				border-radius: 4px;
-				font-family: 'Consolas', monospace;
-			}
+        .info-box code {
+            background: rgba(0, 0, 0, 0.1);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: 'Consolas', monospace;
+        }
 
-			.log-area {
-				background: #1a1a2e;
-				color: #4ade80;
-				font-family: 'Consolas', 'Monaco', monospace;
-				font-size: 0.85rem;
-				padding: 16px;
-				border-radius: 8px;
+        .log-area {
+            background: #1a1a2e;
+            color: #4ade80;
+            font-family: 'Consolas', 'Monaco', monospace;
+            font-size: 0.85rem;
+            padding: 16px;
+            border-radius: 8px;
 				height: 200px;
-				overflow-y: auto;
-				margin-top: 16px;
-			}
+            overflow-y: auto;
+            margin-top: 16px;
+        }
 
-			.log-entry {
-				margin-bottom: 4px;
-			}
+        .log-entry {
+            margin-bottom: 4px;
+        }
 
-			.log-entry.error {
-				color: #f87171;
-			}
+        .log-entry.error {
+            color: #f87171;
+        }
 
-			.log-entry.info {
-				color: #60a5fa;
-			}
+        .log-entry.info {
+            color: #60a5fa;
+        }
 
-			.hidden {
-				display: none;
-			}
+        .hidden {
+            display: none;
+        }
 
-			@keyframes pulse {
+        @keyframes pulse {
 				0%,
 				100% {
 					opacity: 1;
@@ -441,32 +441,32 @@
 				50% {
 					opacity: 0.5;
 				}
-			}
+        }
 
-			.connecting .status-value {
-				animation: pulse 1.5s infinite;
-				color: #ffc107;
-			}
-		</style>
-	</head>
-	<body>
-		<div class="container">
-			<div class="header">
-				<h1>⚖️ Balanza Service</h1>
-				<p>Configuración del servicio de lectura de balanza</p>
-			</div>
+        .connecting .status-value {
+            animation: pulse 1.5s infinite;
+            color: #ffc107;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>⚖️ Balanza Service</h1>
+            <p>Configuración del servicio de lectura de balanza</p>
+        </div>
 
-			<div class="content">
-				<!-- Status Card -->
-				<div class="status-card" id="statusCard">
-					<div class="status-label">Estado del Servicio</div>
-					<div class="status-value" id="statusValue">Conectando...</div>
-				</div>
+        <div class="content">
+            <!-- Status Card -->
+            <div class="status-card" id="statusCard">
+                <div class="status-label">Estado del Servicio</div>
+                <div class="status-value" id="statusValue">Conectando...</div>
+            </div>
 
-				<!-- Weight Display -->
-				<div class="weight-display" id="weightDisplay">
-					<span class="weight-value" id="weightValue">---.---</span>
-					<span class="weight-unit" id="weightUnit">kg</span>
+            <!-- Weight Display -->
+            <div class="weight-display" id="weightDisplay">
+                <span class="weight-value" id="weightValue">---.---</span>
+                <span class="weight-unit" id="weightUnit">kg</span>
 					<div class="weight-status" id="weightStatus">
 						Esperando datos...
 					</div>
@@ -641,78 +641,78 @@
 							Ejemplo: <code>ST,GS, 0.500KG</code>
 						</p>
 					</div>
-				</div>
+            </div>
 
-				<!-- Configuration Form -->
-				<div class="form-group">
-					<label for="comPort">Puerto COM de la Balanza</label>
-					<select id="comPort">
-						<option value="COM1">COM1</option>
-						<option value="COM2">COM2</option>
-						<option value="COM3">COM3</option>
-						<option value="COM4">COM4</option>
-						<option value="COM5">COM5</option>
-						<option value="COM6">COM6</option>
-						<option value="COM7">COM7</option>
-						<option value="COM8">COM8</option>
-						<option value="COM9">COM9</option>
-						<option value="COM10">COM10</option>
-					</select>
-				</div>
+            <!-- Configuration Form -->
+            <div class="form-group">
+                <label for="comPort">Puerto COM de la Balanza</label>
+                <select id="comPort">
+                    <option value="COM1">COM1</option>
+                    <option value="COM2">COM2</option>
+                    <option value="COM3">COM3</option>
+                    <option value="COM4">COM4</option>
+                    <option value="COM5">COM5</option>
+                    <option value="COM6">COM6</option>
+                    <option value="COM7">COM7</option>
+                    <option value="COM8">COM8</option>
+                    <option value="COM9">COM9</option>
+                    <option value="COM10">COM10</option>
+                </select>
+            </div>
 
-				<div class="form-group">
-					<label for="baudRate">Velocidad (Baud Rate)</label>
-					<select id="baudRate">
-						<option value="2400">2400</option>
-						<option value="4800">4800</option>
-						<option value="9600" selected>9600</option>
-						<option value="19200">19200</option>
-						<option value="38400">38400</option>
-						<option value="57600">57600</option>
-						<option value="115200">115200</option>
-					</select>
-				</div>
+            <div class="form-group">
+                <label for="baudRate">Velocidad (Baud Rate)</label>
+                <select id="baudRate">
+                    <option value="2400">2400</option>
+                    <option value="4800">4800</option>
+                    <option value="9600" selected>9600</option>
+                    <option value="19200">19200</option>
+                    <option value="38400">38400</option>
+                    <option value="57600">57600</option>
+                    <option value="115200">115200</option>
+                </select>
+            </div>
 
-				<div class="info-box">
+            <div class="info-box">
 					<strong>WebSocket:</strong> <code>ws://127.0.0.1:3333</code
 					><br />
 					<small
 						>La WebApp se conecta automáticamente a esta dirección.</small
 					>
-				</div>
+            </div>
 
-				<!-- Log Area -->
-				<div class="log-area" id="logArea">
+            <!-- Log Area -->
+            <div class="log-area" id="logArea">
 					<div class="log-entry info">
 						[INFO] Iniciando conexión WebSocket...
 					</div>
-				</div>
+            </div>
 
-				<div class="btn-group">
-					<button class="btn btn-secondary" onclick="testConnection()">
-						Probar Conexión
-					</button>
-					<button class="btn btn-primary" onclick="saveConfig()">
-						Guardar Cambios
-					</button>
-				</div>
-			</div>
-		</div>
+            <div class="btn-group">
+                <button class="btn btn-secondary" onclick="testConnection()">
+                    Probar Conexión
+                </button>
+                <button class="btn btn-primary" onclick="saveConfig()">
+                    Guardar Cambios
+                </button>
+            </div>
+        </div>
+    </div>
 
-		<script>
-			let ws = null;
-			let isConnected = false;
+    <script>
+        let ws = null;
+        let isConnected = false;
 			let lastWeightData = null;
 
-			const statusCard = document.getElementById('statusCard');
-			const statusValue = document.getElementById('statusValue');
-			const weightValue = document.getElementById('weightValue');
-			const weightUnit = document.getElementById('weightUnit');
-			const weightStatus = document.getElementById('weightStatus');
+        const statusCard = document.getElementById('statusCard');
+        const statusValue = document.getElementById('statusValue');
+        const weightValue = document.getElementById('weightValue');
+        const weightUnit = document.getElementById('weightUnit');
+        const weightStatus = document.getElementById('weightStatus');
 			const weightDisplay = document.getElementById('weightDisplay');
-			const logArea = document.getElementById('logArea');
-			const comPort = document.getElementById('comPort');
-			const baudRate = document.getElementById('baudRate');
+        const logArea = document.getElementById('logArea');
+        const comPort = document.getElementById('comPort');
+        const baudRate = document.getElementById('baudRate');
 
 			// Debug elements
 			const debugStatusValue = document.getElementById('debugStatusValue');
@@ -727,36 +727,36 @@
 			const debugStable = document.getElementById('debugStable');
 			const debugValid = document.getElementById('debugValid');
 
-			function log(message, type = 'log') {
-				const timestamp = new Date().toLocaleTimeString();
-				const entry = document.createElement('div');
-				entry.className = `log-entry ${type}`;
-				entry.textContent = `[${timestamp}] ${message}`;
-				logArea.appendChild(entry);
-				logArea.scrollTop = logArea.scrollHeight;
-			}
+        function log(message, type = 'log') {
+            const timestamp = new Date().toLocaleTimeString();
+            const entry = document.createElement('div');
+            entry.className = `log-entry ${type}`;
+            entry.textContent = `[${timestamp}] ${message}`;
+            logArea.appendChild(entry);
+            logArea.scrollTop = logArea.scrollHeight;
+        }
 
-			function updateStatus(connected, error = null) {
-				isConnected = connected;
+        function updateStatus(connected, error = null) {
+            isConnected = connected;
 				statusCard.className =
 					'status-card ' + (connected ? 'connected' : 'disconnected');
+            
+            if (connected) {
+                statusValue.textContent = 'Conectado';
+                statusValue.className = 'status-value connected';
+            } else {
+                statusValue.textContent = error || 'Desconectado';
+                statusValue.className = 'status-value disconnected';
+            }
+        }
 
-				if (connected) {
-					statusValue.textContent = 'Conectado';
-					statusValue.className = 'status-value connected';
-				} else {
-					statusValue.textContent = error || 'Desconectado';
-					statusValue.className = 'status-value disconnected';
-				}
-			}
-
-			function updateWeight(data) {
+        function updateWeight(data) {
 				lastWeightData = data;
 
 				if (data.value !== null && data.value !== undefined) {
 					// Actualizar valor principal
-					weightValue.textContent = data.value.toFixed(3);
-					weightUnit.textContent = data.unit || 'kg';
+                weightValue.textContent = data.value.toFixed(3);
+                weightUnit.textContent = data.unit || 'kg';
 
 					// Actualizar estado del display según la validez
 					weightDisplay.className = 'weight-display';
@@ -866,9 +866,9 @@
 						? 'info'
 						: 'log';
 					log(logMsg, logType);
-				} else {
-					weightValue.textContent = '---.---';
-					weightStatus.textContent = 'Sin datos';
+            } else {
+                weightValue.textContent = '---.---';
+                weightStatus.textContent = 'Sin datos';
 					rawData.textContent = '→ No hay datos disponibles';
 				}
 			}
@@ -884,47 +884,83 @@
 				return text.replace(/[&<>"']/g, m => map[m]);
 			}
 
-			function connectWebSocket() {
-				try {
-					ws = new WebSocket('ws://127.0.0.1:3333');
+			function updateConnectionStatus(status) {
+				if (!status.connected) {
+					// Cable desconectado
+					statusCard.className = 'status-card disconnected';
+					statusValue.textContent = '❌ Cable Desconectado';
+					statusValue.className = 'status-value disconnected';
 
-					ws.onopen = () => {
-						log('Conectado al servicio', 'info');
-						updateStatus(true);
-					};
+					weightDisplay.className = 'weight-display invalid';
+					weightStatus.textContent = '⚠️ Puerto serial cerrado';
+
+					log('❌ CABLE DESCONECTADO - Verificar conexión física', 'error');
+				} else if (!status.hasData) {
+					// Cable conectado pero sin datos (balanza apagada)
+					statusCard.className = 'status-card connecting'; // Amarillo
+					statusValue.textContent = '⚠️ Sin Datos';
+					statusValue.className = 'status-value';
+					statusValue.style.color = '#ffc107';
+
+					weightDisplay.className = 'weight-display unstable';
+					weightStatus.textContent = '⚠️ Balanza apagada o sin respuesta';
+
+					if (status.error) {
+						log(`⚠️ ${status.error}`, 'info');
+					}
+				} else {
+					// Todo OK - restaurar a conectado
+					if (statusCard.className !== 'status-card connected') {
+						statusCard.className = 'status-card connected';
+						statusValue.textContent = 'Conectado';
+						statusValue.className = 'status-value connected';
+						statusValue.style.color = '';
+						log('✅ Recibiendo datos de la balanza', 'info');
+					}
+            }
+        }
+
+        function connectWebSocket() {
+            try {
+                ws = new WebSocket('ws://127.0.0.1:3333');
+
+                ws.onopen = () => {
+                    log('Conectado al servicio', 'info');
+                    updateStatus(true);
+                };
 
 					ws.onmessage = event => {
-						try {
-							const msg = JSON.parse(event.data);
-
-							switch (msg.type) {
-								case 'welcome':
+                    try {
+                        const msg = JSON.parse(event.data);
+                        
+                        switch (msg.type) {
+                            case 'welcome':
 									log(
 										`Servicio: ${msg.data.service} v${msg.data.version}`,
 										'info'
 									);
-									break;
-
-								case 'status':
-									if (msg.data.connected) {
+                                break;
+                            
+                            case 'status':
+                                if (msg.data.connected) {
 										log(
 											`✓ Balanza conectada en ${msg.data.port} @ ${msg.data.baudRate} baud`,
 											'info'
 										);
-										comPort.value = msg.data.port;
-										baudRate.value = msg.data.baudRate;
-									} else {
+                                    comPort.value = msg.data.port;
+                                    baudRate.value = msg.data.baudRate;
+                                } else {
 										log(
 											`✗ Balanza desconectada: ${
 												msg.data.error || 'Sin conexión'
 											}`,
 											'error'
 										);
-									}
-									break;
-
-								case 'weight':
-									updateWeight(msg.data);
+                                }
+                                break;
+                            
+                            case 'weight':
+                                updateWeight(msg.data);
 
 									// Log adicional para debugging si hay error
 									if (msg.data.error) {
@@ -934,72 +970,77 @@
 												: '⚠️ UNDERLOAD DETECTADO - Verificar sensor o calibración';
 										log(errorMsg, 'error');
 									}
-									break;
+                                break;
+                            
+                            case 'error':
+                                log(`Error: ${msg.data.message}`, 'error');
+                                break;
+                            
+                            case 'ping':
+                                // Responder pong
+                                ws.send(JSON.stringify({ type: 'pong' }));
+                                break;
 
-								case 'error':
-									log(`Error: ${msg.data.message}`, 'error');
-									break;
+						case 'connection_status':
+							// Actualizar indicadores visuales basados en el estado
+							updateConnectionStatus(msg.data);
+							break;
+                        }
+                    } catch (e) {
+                        log(`Error parseando mensaje: ${e.message}`, 'error');
+                    }
+                };
 
-								case 'ping':
-									// Responder pong
-									ws.send(JSON.stringify({ type: 'pong' }));
-									break;
-							}
-						} catch (e) {
-							log(`Error parseando mensaje: ${e.message}`, 'error');
-						}
-					};
-
-					ws.onclose = () => {
-						log('Desconectado del servicio', 'error');
-						updateStatus(false);
-						// Reconectar después de 3 segundos
-						setTimeout(connectWebSocket, 3000);
-					};
+                ws.onclose = () => {
+                    log('Desconectado del servicio', 'error');
+                    updateStatus(false);
+                    // Reconectar después de 3 segundos
+                    setTimeout(connectWebSocket, 3000);
+                };
 
 					ws.onerror = error => {
-						log('Error de conexión WebSocket', 'error');
-						updateStatus(false, 'Error de conexión');
-					};
-				} catch (e) {
-					log(`Error: ${e.message}`, 'error');
-					updateStatus(false, 'No se pudo conectar');
-				}
-			}
+                    log('Error de conexión WebSocket', 'error');
+                    updateStatus(false, 'Error de conexión');
+                };
+            } catch (e) {
+                log(`Error: ${e.message}`, 'error');
+                updateStatus(false, 'No se pudo conectar');
+            }
+        }
 
-			function testConnection() {
-				log('Probando conexión...', 'info');
+        function testConnection() {
+            log('Probando conexión...', 'info');
+            
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'get_status' }));
+                log('Solicitud de estado enviada', 'info');
+            } else {
+                log('No hay conexión WebSocket activa', 'error');
+                connectWebSocket();
+            }
+        }
 
-				if (ws && ws.readyState === WebSocket.OPEN) {
-					ws.send(JSON.stringify({ type: 'get_status' }));
-					log('Solicitud de estado enviada', 'info');
-				} else {
-					log('No hay conexión WebSocket activa', 'error');
-					connectWebSocket();
-				}
-			}
-
-			function saveConfig() {
-				const newPort = comPort.value;
-				const newBaud = baudRate.value;
-
-				log(`Guardando configuración: ${newPort} @ ${newBaud}`, 'info');
-
-				// Nota: Esta página es solo informativa
-				// Para cambiar la configuración real, editar config.json
-				alert(
-					'Para cambiar la configuración del puerto:\n\n' +
-						'1. Abra el archivo config.json en la carpeta de instalación\n' +
+        function saveConfig() {
+            const newPort = comPort.value;
+            const newBaud = baudRate.value;
+            
+            log(`Guardando configuración: ${newPort} @ ${newBaud}`, 'info');
+            
+            // Nota: Esta página es solo informativa
+            // Para cambiar la configuración real, editar config.json
+            alert(
+                'Para cambiar la configuración del puerto:\n\n' +
+                '1. Abra el archivo config.json en la carpeta de instalación\n' +
 						'2. Cambie "port" a "' +
 						newPort +
 						'"\n' +
 						'3. Cambie "baudRate" a ' +
 						newBaud +
 						'\n' +
-						'4. Reinicie el servicio desde el menú de inicio\n\n' +
-						'Carpeta: C:\\Program Files\\BalanzaService\\app\\config.json'
-				);
-			}
+                '4. Reinicie el servicio desde el menú de inicio\n\n' +
+                'Carpeta: C:\\Program Files\\BalanzaService\\app\\config.json'
+            );
+        }
 
 			function toggleReference() {
 				const refTable = document.getElementById('referenceTable');
@@ -1013,13 +1054,13 @@
 				}
 			}
 
-			// Iniciar conexión al cargar
-			document.addEventListener('DOMContentLoaded', () => {
-				log('Página cargada, conectando...', 'info');
-				statusCard.className = 'status-card connecting';
-				statusValue.textContent = 'Conectando...';
-				connectWebSocket();
-			});
-		</script>
-	</body>
+        // Iniciar conexión al cargar
+        document.addEventListener('DOMContentLoaded', () => {
+            log('Página cargada, conectando...', 'info');
+            statusCard.className = 'status-card connecting';
+            statusValue.textContent = 'Conectando...';
+            connectWebSocket();
+        });
+    </script>
+</body>
 </html>

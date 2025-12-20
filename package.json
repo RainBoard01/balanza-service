@@ -1,6 +1,6 @@
 {
 	"name": "balanza-service",
-	"version": "1.0.2",
+	"version": "1.0.3",
 	"description": "Servicio de Windows para lectura de balanza por puerto serial y exposición vía WebSocket",
 	"main": "src/index.js",
 	"scripts": {
