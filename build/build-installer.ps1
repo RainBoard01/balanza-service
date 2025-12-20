@@ -6,7 +6,6 @@
 
 param(
     [string]$NodeVersion = "v20.10.0",
-    [string]$NssmVersion = "2.24",
     [switch]$SkipDownloads
 )
 
@@ -65,35 +64,22 @@ if (-not $SkipDownloads) {
         exit 1
     }
 
-    # Descargar NSSM
-    Write-Host "[3/6] Descargando NSSM $NssmVersion..." -ForegroundColor Yellow
-    $nssmUrl = "https://nssm.cc/release/nssm-$NssmVersion.zip"
-    $nssmZip = Join-Path $BUILD_DIR "nssm.zip"
-
-    try {
-        Invoke-WebRequest -Uri $nssmUrl -OutFile $nssmZip -UseBasicParsing
-        
-        Write-Host "     Extrayendo NSSM..." -ForegroundColor Gray
-        Expand-Archive -Path $nssmZip -DestinationPath $BUILD_DIR -Force
-        
-        # Mover nssm.exe (versión 64-bit)
-        $nssmPath = Join-Path $BUILD_DIR "nssm-$NssmVersion\win64\nssm.exe"
-        Move-Item $nssmPath (Join-Path $BUILD_DIR "nssm.exe") -Force
-        
-        # Limpiar
-        Remove-Item -Recurse -Force (Join-Path $BUILD_DIR "nssm-$NssmVersion")
-        Remove-Item $nssmZip
-        
-        Write-Host "     NSSM descargado correctamente" -ForegroundColor Green
-    }
-    catch {
-        Write-Host "ERROR: No se pudo descargar NSSM: $_" -ForegroundColor Red
-        exit 1
-    }
 }
 else {
     Write-Host "[2/6] Saltando descarga de Node.js (--SkipDownloads)" -ForegroundColor Gray
-    Write-Host "[3/6] Saltando descarga de NSSM (--SkipDownloads)" -ForegroundColor Gray
+}
+
+# Copiar NSSM desde vendor (incluido en el repo)
+Write-Host "[3/6] Copiando NSSM desde vendor..." -ForegroundColor Yellow
+$nssmSource = Join-Path $ROOT_DIR "vendor\nssm.exe"
+if (Test-Path $nssmSource) {
+    Copy-Item $nssmSource (Join-Path $BUILD_DIR "nssm.exe") -Force
+    Write-Host "     NSSM copiado correctamente" -ForegroundColor Green
+}
+else {
+    Write-Host "ERROR: No se encontró vendor\nssm.exe" -ForegroundColor Red
+    Write-Host "       Descárgalo de https://nssm.cc y colócalo en la carpeta vendor/" -ForegroundColor Yellow
+    exit 1
 }
 
 # Copiar aplicación

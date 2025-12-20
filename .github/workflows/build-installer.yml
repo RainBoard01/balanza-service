@@ -15,7 +15,6 @@ on:
 
 env:
    NODE_VERSION: '20.10.0'
-   NSSM_VERSION: '2.24'
 
 jobs:
    build:
@@ -51,14 +50,10 @@ jobs:
               Remove-Item -Recurse "node-v${{ env.NODE_VERSION }}-win-x64"
               Remove-Item "node.zip"
 
-         - name: Download NSSM
+         - name: Copy NSSM from vendor
            run: |
-              $nssmUrl = "https://nssm.cc/release/nssm-${{ env.NSSM_VERSION }}.zip"
-              Invoke-WebRequest -Uri $nssmUrl -OutFile "nssm.zip"
-              Expand-Archive -Path "nssm.zip" -DestinationPath "."
-              Move-Item "nssm-${{ env.NSSM_VERSION }}\win64\nssm.exe" "build\staging\nssm.exe"
-              Remove-Item -Recurse "nssm-${{ env.NSSM_VERSION }}"
-              Remove-Item "nssm.zip"
+              Copy-Item "vendor\nssm.exe" "build\staging\nssm.exe"
+              Write-Host "NSSM copied from vendor folder"
 
          - name: Copy application files
            run: |
