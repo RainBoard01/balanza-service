@@ -98,6 +98,22 @@ class WeightParser {
 				'i'
 			),
 		];
+
+		// Eventos conocidos que no son peso
+		this.knownEvents = {
+			SAVE: 'save',
+			PRINT: 'print',
+			ACC: 'accumulate',
+			TOTAL: 'total',
+			TARE: 'tare',
+			ZERO: 'zero',
+			CLEAR: 'clear',
+			CLR: 'clear',
+			HOLD: 'hold',
+			RELEASE: 'release',
+			ERR: 'error',
+			CAL: 'calibrate',
+		};
 	}
 
 	/**
@@ -112,6 +128,20 @@ class WeightParser {
 
 		// Limpiar la línea (trim) pero mantener mayúsculas como vienen
 		line = line.trim();
+
+		// 1. Detectar Eventos
+		// Si es una línea de texto corto sin números, probablemente es un evento
+		if (line.length < 20 && /^[a-zA-Z]+$/.test(line)) {
+			const upperLine = line.toUpperCase();
+			if (this.knownEvents[upperLine]) {
+				return {
+					isEvent: true,
+					name: this.knownEvents[upperLine],
+					raw: line,
+					timestamp: new Date().toISOString(),
+				};
+			}
+		}
 
 		// Intentar con el patrón principal primero
 		let match = line.match(this.pattern);

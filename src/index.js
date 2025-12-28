@@ -287,12 +287,19 @@ serialReader.on('data', rawLine => {
 	const parsed = parser.parse(rawLine);
 
 	if (parsed) {
-		// Actualizar que estamos recibiendo datos
+		// Actualizar que estamos recibiendo datos (sea peso o evento)
 		if (!connectionStatus.hasData) {
 			connectionStatus.hasData = true;
 			connectionStatus.error = null;
 			connectionStatus.lastUpdate = new Date().toISOString();
 			broadcast('status', connectionStatus);
+		}
+
+		// Manejo de eventos (mensajes no numéricos como 'save', 'print', etc.)
+		if (parsed.isEvent) {
+			logger.info(`Evento balanza recibido: ${parsed.name} (${parsed.raw})`);
+			broadcast('scale_event', parsed);
+			return; // No actualizar currentWeight para no borrar el último peso válido
 		}
 
 		currentWeight = {

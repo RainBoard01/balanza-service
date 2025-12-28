@@ -17,6 +17,26 @@
 | `NT`   | Net    | Peso neto    |
 | `TR`   | Tare   | Tara         |
 
+## Eventos de Balanza (NUEVO)
+
+Además de los datos de peso, el parser detecta eventos o comandos enviados por la balanza (ej. al presionar botones físicos).
+
+| Evento Raw | Nombre Estandarizado | Descripción Típica                |
+|------------|----------------------|-----------------------------------|
+| `save`     | `save`               | Impresión / Guardado de datos     |
+| `print`    | `print`              | Comando de impresión              |
+| `acc`      | `accumulate`         | Acumular peso en memoria          |
+| `total`    | `total`              | Mostrar/Imprimir total acumulado  |
+| `tare`     | `tare`               | Aplicar tara (teclado físico)     |
+| `zero`     | `zero`               | Poner a cero (teclado físico)     |
+| `clear`    | `clear`              | Limpiar memoria / Reset           |
+| `hold`     | `hold`               | Retención de pico activada        |
+| `release`  | `release`            | Retención de pico liberada        |
+| `err`      | `error`              | Error genérico reportado          |
+| `cal`      | `calibrate`          | Modo calibración                  |
+
+Estos eventos se emiten como mensajes independientes y **no modifican** el último valor de peso leído.
+
 ## Unidades de Medida Soportadas
 
 Las unidades se reciben en **MAYÚSCULAS** desde el stream:
@@ -49,6 +69,8 @@ GS,  10.000KG          (Sin estado, asume ST)
 
 ## Estructura del Objeto Retornado
 
+### Respuesta de Peso (Estándar)
+
 ```javascript
 {
   value: 0.5,           // Valor numérico
@@ -70,6 +92,17 @@ GS,  10.000KG          (Sin estado, asume ST)
 }
 ```
 
+### Respuesta de Evento (NUEVO)
+
+```javascript
+{
+  isEvent: true,
+  name: 'save',         // Nombre estandarizado del evento
+  raw: 'save',          // Texto original recibido
+  timestamp: '2023-12-28T10:00:00.000Z'
+}
+```
+
 ## Uso Básico
 
 ```javascript
@@ -78,18 +111,14 @@ const WeightParser = require('./src/weight-parser');
 const parser = new WeightParser();
 
 // Parsear una línea del stream
-const result = parser.parse('ST,GS,    0.500KG');
+const result = parser.parse('save');
 
-if (result && result.valid) {
-  if (result.stable) {
-    console.log(`Peso estable: ${result.value} ${result.unit}`);
-    // Usar el valor
-  } else {
-    console.log('Esperando estabilización...');
+if (result) {
+  if (result.isEvent) {
+    console.log(`Evento recibido: ${result.name}`);
+  } else if (result.valid) {
+    console.log(`Peso: ${result.value} ${result.unit}`);
   }
-} else if (result && result.error) {
-  console.error(`Error: ${result.error}`);
-  // Manejar error de overload/underload
 }
 ```
 

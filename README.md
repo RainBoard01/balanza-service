@@ -58,6 +58,17 @@ El servicio expone un **WebSocket** en `ws://127.0.0.1:3333` para comunicación 
   }
 }
 
+// Evento de balanza (al presionar botones físicos, ej: PRINT)
+{
+  "type": "scale_event",
+  "data": {
+    "isEvent": true,
+    "name": "save",
+    "raw": "save",
+    "timestamp": "..."
+  }
+}
+
 // Heartbeat (cada 30s)
 { "type": "ping", "data": { "timestamp": 1702999999999 } }
 
@@ -107,6 +118,12 @@ function useBalanza() {
 			switch (msg.type) {
 				case 'weight':
 					setPeso(msg.data);
+					break;
+				case 'scale_event':
+					console.log('Evento de balanza:', msg.data.name);
+					if (msg.data.name === 'save' || msg.data.name === 'print') {
+						// Guardar peso actual
+					}
 					break;
 				case 'status':
 					setStatus(msg.data);
