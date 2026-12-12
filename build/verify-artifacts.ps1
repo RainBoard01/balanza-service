@@ -37,7 +37,7 @@ $package = (Get-Content -Raw -LiteralPath "$PSScriptRoot\..\package.json" | Conv
 $version = if ($CI) {
     Resolve-InstallerVersion $package $env:GITHUB_EVENT_NAME $env:RELEASE_TAG $env:GITHUB_REF $env:MANUAL_VERSION
 } else { Resolve-InstallerVersion $package 'local' }
-foreach ($file in 'node.exe','nssm.exe','version.iss') {
+foreach ($file in 'node.exe','nssm.exe','version.iss','config.default.json') {
     if (Test-Path -LiteralPath "$stage\$file") { throw 'Staging not clean' }
 }
 $work = New-Item -ItemType Directory -Path ([IO.Path]::Combine([IO.Path]::GetTempPath(), [guid]::NewGuid().ToString()))

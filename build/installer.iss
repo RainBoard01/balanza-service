@@ -82,7 +82,8 @@ Source: "staging\nssm.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Aplicación
 Source: "staging\app\*"; DestDir: "{app}\app"; Excludes: "\config.json"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "staging\app\config.json"; DestDir: "{app}\app"; Flags: onlyifdoesntexist; Check: IsFreshInstall
+; La configuracion por defecto se instala por nombre y solo en instalacion nueva; staging\app nunca contiene config.json.
+Source: "staging\config.default.json"; DestDir: "{app}\app"; DestName: "config.json"; Flags: onlyifdoesntexist; Check: IsFreshInstall
 
 ; Scripts auxiliares
 Source: "staging\ver-logs.cmd"; DestDir: "{app}"; Flags: ignoreversion
@@ -107,11 +108,12 @@ Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 ; Abrir config wizard después de instalar (opcional)
 Filename: "{app}\config-wizard.html"; Description: "{cm:ConfigurePort}"; Flags: postinstall nowait skipifsilent skipifdoesntexist shellexec unchecked; Check: IsFreshInstall
 
-; Tras el Prepare (servicio detenido, copia de binarios hecha) y antes de copiar archivos (Inno procesa
-; InstallDelete al iniciar la instalacion, despues de PrepareToInstall): sin restos de modulos antiguos.
+; Solo en la actualizacion en el sitio (Prepare codigo 0: servicio detenido, copia de binarios hecha) y antes de
+; copiar archivos (Inno procesa InstallDelete al iniciar la instalacion, despues de PrepareToInstall): sin restos
+; de modulos antiguos. Tras una migracion (codigo 11) la carpeta es nueva y no hay nada que borrar.
 [InstallDelete]
-Type: filesandordirs; Name: "{app}\app\src"; Check: IsPrepared
-Type: filesandordirs; Name: "{app}\app\node_modules"; Check: IsPrepared
+Type: filesandordirs; Name: "{app}\app\src"; Check: IsInPlacePrepared
+Type: filesandordirs; Name: "{app}\app\node_modules"; Check: IsInPlacePrepared
 
 [UninstallDelete]
 ; Eliminar logs al desinstalar
@@ -121,6 +123,7 @@ Type: filesandordirs; Name: "{app}\logs"
 var
   FreshInstall: Boolean;
   Prepared: Boolean;   // servicio detenido por Prepare
+  Migrated: Boolean;   // Prepare movio la carpeta anterior y creo una nueva (codigo 11)
   Completed: Boolean;  // instalacion terminada con el servicio iniciado
 
 function IsFreshInstall(): Boolean;
@@ -128,14 +131,26 @@ begin
   Result := FreshInstall;
 end;
 
-function IsPrepared(): Boolean;
+function IsInPlacePrepared(): Boolean;
 begin
-  Result := Prepared;
+  Result := Prepared and not Migrated;
 end;
 
 function LifecycleLog(): String;
 begin
   Result := ExpandConstant('{tmp}\service-lifecycle.log');
+end;
+
+// La carpeta forma parte de la linea de comandos elevada: sin comillas, % ni caracteres de control.
+function IsSafeAppDir(): Boolean;
+var
+  Dir: String;
+  I: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  Result := Dir <> '';
+  for I := 1 to Length(Dir) do
+    if (Dir[I] = '"') or (Dir[I] = '%') or (Ord(Dir[I]) < 32) then Result := False;
 end;
 
 function RunLifecycle(Phase: String): Integer;
@@ -144,6 +159,11 @@ var
   Code: Integer;
 begin
   Result := -1;
+  if not IsSafeAppDir() then
+  begin
+    Result := 39;
+    Exit;
+  end;
   if IsUninstaller then
   begin
     Script := ExpandConstant('{app}\service-lifecycle.ps1');
@@ -170,32 +190,53 @@ begin
     Prepared := False;
 end;
 
-// Mensaje por clase de fallo; la ultima linea del registro (solo ruta y SID) indica el detalle.
+// Solo las lineas del registro con la forma LC<codigo> <detalle> (ruta y SID) se muestran.
+function IsLifecycleLine(Line: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Copy(Line, 1, 2) <> 'LC' then Exit;
+  I := 3;
+  while I <= Length(Line) do
+  begin
+    if (Line[I] < '0') or (Line[I] > '9') then Break;
+    I := I + 1;
+  end;
+  if (I > 3) and (I <= Length(Line)) then Result := Line[I] = ' ';
+end;
+
+// Mensaje por clase de fallo; la ultima linea del registro, si es LC<codigo> <detalle>, indica el detalle.
 function LifecycleMessage(Code: Integer): String;
 var
   Lines: TArrayOfString;
 begin
   case Code of
     20: Result := 'Los permisos de la carpeta de instalacion permiten modificar archivos a cuentas no confiables.';
-    21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico) o un enlace fisico (hard link). Para listar los enlaces fisicos de un archivo use: fsutil hardlink list <archivo>.';
+    21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico) o un enlace fisico (hard link), o la ruta no se resuelve a si misma. Para listar los enlaces fisicos de un archivo use: fsutil hardlink list <archivo>.';
     22: Result := 'La carpeta elegida no coincide con la instalacion registrada de BalanzaService, o el registro no se pudo leer. Use la carpeta original.';
     23: Result := 'No se pudo determinar el estado de BalanzaService.';
     24: Result := 'BalanzaService no cambio de estado en 30 segundos.';
-    25: Result := 'No se pudieron aplicar o verificar los permisos seguros. Se restauraron los permisos originales y el servicio no se modifico.';
-    26: Result := 'Fallo la aplicacion de permisos y tambien su restauracion. Restaure con icacls desde la copia en %ProgramData%\BalanzaService-backup (docs/installer-upgrade.md).';
-    27: Result := 'No se pudo guardar la copia de permisos en %ProgramData%\BalanzaService-backup. No se modifico nada.';
+    25: Result := 'No se pudo crear la carpeta de instalacion protegida (ya existia o no hubo permiso). No se modifico el servicio.';
+    27: Result := 'No se pudo preparar la carpeta protegida %ProgramData%\BalanzaService-backup ni la copia de binarios. No se modifico nada.';
     28: Result := 'La carpeta ya existe, no esta vacia y no hay servicio registrado. Elija una carpeta vacia o inexistente.';
     29: Result := 'La actualizacion no pudo iniciar el servicio o este no se mantuvo estable (reinicios del proceso o puerto sin respuesta durante 20 segundos). Se restauro la version anterior y el servicio esta en ejecucion.';
-    30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Restaure desde %ProgramData%\BalanzaService-backup\files e inicie BalanzaService (docs/installer-upgrade.md).';
+    30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Sus archivos estan en la carpeta de instalacion con sufijo .old-<id> o en %ProgramData%\BalanzaService-backup\files; inicie BalanzaService (docs/installer-upgrade.md).';
     31: Result := 'El ayudante instalado fue modificado o falta; no se ejecuta con privilegios. Reinstale BalanzaService.';
     32: Result := 'La carpeta de instalacion no puede ser una unidad, un recurso de red ni una carpeta del sistema. Elija una subcarpeta propia, por ejemplo C:\BalanzaService.';
-    33: Result := 'No se pudo detener BalanzaService para actualizar. Se volvio a iniciar y esta en ejecucion; no se modificaron archivos y los permisos seguros se conservan. Reintente la instalacion.';
-    34: Result := 'No se pudo detener BalanzaService para actualizar y tampoco se pudo confirmar que este en ejecucion. No se modificaron archivos. Inicie el servicio desde services.msc y reintente (docs/installer-upgrade.md).';
+    33: Result := 'No se pudo detener BalanzaService para actualizar. Se volvio a iniciar y esta en ejecucion; no se movio ni modifico nada. Reintente la instalacion.';
+    34: Result := 'No se pudo detener BalanzaService para actualizar y tampoco se pudo confirmar que este en ejecucion. No se modifico nada. Inicie el servicio desde services.msc y reintente (docs/installer-upgrade.md).';
+    35: Result := 'La carpeta de instalacion esta en uso y no se pudo mover: cierre ventanas o programas que usan la carpeta (Explorador de archivos, simbolo del sistema, editores) y reintente. No se modifico nada y el servicio esta en ejecucion.';
+    36: Result := 'Otra carpeta ocupo el nombre de la instalacion durante la migracion. Se restauro la instalacion anterior y el servicio esta en ejecucion; la carpeta ajena se conservo con sufijo .new-<id> (docs/installer-upgrade.md).';
+    37: Result := 'config.json falta o no es seguro (enlace, enlace fisico, mas de 64 KiB, JSON invalido o abierto para escritura). No se modifico nada.';
+    38: Result := 'La migracion fallo despues de mover la carpeta. Se restauro la instalacion anterior y el servicio esta en ejecucion.';
+    39: Result := 'La carpeta de instalacion contiene comillas, % o caracteres de control, que no se admiten. Elija otra carpeta.';
   else
     Result := 'No se pudo completar la operacion sobre BalanzaService.';
   end;
   if LoadStringsFromFile(LifecycleLog(), Lines) and (GetArrayLength(Lines) > 0) then
-    Result := Result + #13#10 + Lines[GetArrayLength(Lines) - 1];
+    if IsLifecycleLine(Lines[GetArrayLength(Lines) - 1]) then
+      Result := Result + #13#10 + Lines[GetArrayLength(Lines) - 1];
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -205,8 +246,9 @@ begin
   ExtractTemporaryFile('service-lifecycle.ps1');
   Code := RunLifecycle('Prepare');
   FreshInstall := Code = 10;
-  Prepared := Code = 0;
-  if FreshInstall or (Code = 0) then
+  Migrated := Code = 11;
+  Prepared := (Code = 0) or Migrated;
+  if FreshInstall or Prepared then
     Result := ''
   else
     Result := LifecycleMessage(Code);

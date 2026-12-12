@@ -54,7 +54,8 @@ jobs:
               Copy-Item -Recurse "src" "build\staging\app\src"
               Copy-Item -Recurse "node_modules" "build\staging\app\node_modules"
               Copy-Item "package.json" "build\staging\app\package.json"
-              Copy-Item "config.json" "build\staging\app\config.json"
+              Copy-Item "config.json" "build\staging\config.default.json"
+              if (Test-Path "build\staging\app\config.json") { throw "staging\app\config.json must not exist" }
 
          - name: Create auxiliary scripts
            run: |
