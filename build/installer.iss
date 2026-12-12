@@ -177,7 +177,7 @@ var
 begin
   case Code of
     20: Result := 'Los permisos de la carpeta de instalacion permiten modificar archivos a cuentas no confiables.';
-    21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico).';
+    21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico) o un enlace fisico (hard link). Para listar los enlaces fisicos de un archivo use: fsutil hardlink list <archivo>.';
     22: Result := 'La carpeta elegida no coincide con la instalacion registrada de BalanzaService, o el registro no se pudo leer. Use la carpeta original.';
     23: Result := 'No se pudo determinar el estado de BalanzaService.';
     24: Result := 'BalanzaService no cambio de estado en 30 segundos.';
@@ -185,10 +185,12 @@ begin
     26: Result := 'Fallo la aplicacion de permisos y tambien su restauracion. Restaure con icacls desde la copia en %ProgramData%\BalanzaService-backup (docs/installer-upgrade.md).';
     27: Result := 'No se pudo guardar la copia de permisos en %ProgramData%\BalanzaService-backup. No se modifico nada.';
     28: Result := 'La carpeta ya existe, no esta vacia y no hay servicio registrado. Elija una carpeta vacia o inexistente.';
-    29: Result := 'La actualizacion no pudo iniciar el servicio. Se restauro la version anterior y el servicio esta en ejecucion.';
+    29: Result := 'La actualizacion no pudo iniciar el servicio o este no se mantuvo estable (reinicios del proceso o puerto sin respuesta durante 20 segundos). Se restauro la version anterior y el servicio esta en ejecucion.';
     30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Restaure desde %ProgramData%\BalanzaService-backup\files e inicie BalanzaService (docs/installer-upgrade.md).';
     31: Result := 'El ayudante instalado fue modificado o falta; no se ejecuta con privilegios. Reinstale BalanzaService.';
     32: Result := 'La carpeta de instalacion no puede ser una unidad, un recurso de red ni una carpeta del sistema. Elija una subcarpeta propia, por ejemplo C:\BalanzaService.';
+    33: Result := 'No se pudo detener BalanzaService para actualizar. Se volvio a iniciar y esta en ejecucion; no se modificaron archivos y los permisos seguros se conservan. Reintente la instalacion.';
+    34: Result := 'No se pudo detener BalanzaService para actualizar y tampoco se pudo confirmar que este en ejecucion. No se modificaron archivos. Inicie el servicio desde services.msc y reintente (docs/installer-upgrade.md).';
   else
     Result := 'No se pudo completar la operacion sobre BalanzaService.';
   end;

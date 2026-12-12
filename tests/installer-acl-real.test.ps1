@@ -128,8 +128,10 @@ try {
             else { Set-Content -LiteralPath "$app\$part" -Value $Text }
         }
     }
+    # A backup is built in files.new and becomes files only through Publish-InstallBackup.
+    function Save-Backup($Dir) { Backup-InstallFiles $app $Dir; Publish-InstallBackup $Dir }
     Set-Parts 'old'
-    Backup-InstallFiles $app "$work\files-backup"
+    Save-Backup "$work\files-backup"
     Assert-True (Test-Path -LiteralPath "$work\files-backup\files\READY") 'binary backup not marked ready'
     Set-Parts 'new'
     Set-Content -LiteralPath "$app\app\src\stale.js" -Value 'x'
@@ -144,7 +146,7 @@ try {
     # Baseline layout: the 45d5700 installer never shipped the helper. Backup must still succeed.
     Set-Parts 'old'
     Remove-Item -LiteralPath "$app\service-lifecycle.ps1" -Force
-    Backup-InstallFiles $app "$work\files-baseline"
+    Save-Backup "$work\files-baseline"
     $manifest = @(Get-Content -LiteralPath "$work\files-baseline\files\READY")
     Assert-True ($manifest -notcontains 'service-lifecycle.ps1' -and $manifest -contains 'app\src' -and $manifest.Count -eq $InstallParts.Count - 1) "unexpected manifest: $manifest"
     Set-Parts 'new'    # the upgrade adds the helper
@@ -154,12 +156,28 @@ try {
         $file = if ($part -like 'app\*') { "$app\$part\a.js" } else { "$app\$part" }
         Assert-True ((Get-Content -LiteralPath $file -Raw).Trim() -eq 'old') "baseline part not restored: $part"
     }
-    # A required part missing fails closed: no READY, so no restore can follow.
+    # A required part missing fails closed and the existing READY backup is left exactly as it was.
     Remove-Item -LiteralPath "$app\app\node_modules" -Recurse -Force
     $threw = $false
     try { Backup-InstallFiles $app "$work\files-baseline" } catch { $threw = $true }
-    Assert-True ($threw -and !(Test-Path -LiteralPath "$work\files-baseline\files\READY")) 'required part missing must fail closed'
-    Write-Output 'PASS baseline-layout backup and restore (helper optional, required parts enforced)'
+    Assert-True $threw 'required part missing must fail closed'
+    Assert-True ((@(Get-Content -LiteralPath "$work\files-baseline\files\READY") -join ',') -eq ($manifest -join ',')) 'existing READY backup changed by a broken source'
+    Assert-True ((Get-Content -LiteralPath "$work\files-baseline\files\app\node_modules\a.js" -Raw).Trim() -eq 'old') 'existing backup content lost'
+    Assert-True (!(Test-Path -LiteralPath "$work\files-baseline\files.new")) 'broken source left a staging folder'
+    Write-Output 'PASS baseline-layout backup and restore (helper optional, required parts enforced, last good backup kept)'
+
+    # Generations: the new copy replaces the old only after the swap; an interrupted swap is recovered.
+    Set-Parts 'v1'; Save-Backup "$work\gen"
+    Set-Parts 'v2'; Save-Backup "$work\gen"
+    Assert-True ((Get-Content -LiteralPath "$work\gen\files\app\src\a.js" -Raw).Trim() -eq 'v2') 'new generation not published'
+    Assert-True (!(Test-Path -LiteralPath "$work\gen\files.old") -and !(Test-Path -LiteralPath "$work\gen\files.new")) 'generation leftovers'
+    Rename-Item -LiteralPath "$work\gen\files" -NewName 'files.old'    # crash between the two renames
+    Remove-Item -LiteralPath "$app\app\src" -Recurse -Force
+    $threw = $false
+    try { Backup-InstallFiles $app "$work\gen" } catch { $threw = $true }
+    Assert-True ($threw -and (Test-Path -LiteralPath "$work\gen\files\READY") -and !(Test-Path -LiteralPath "$work\gen\files.old")) 'interrupted swap not recovered'
+    Write-Output 'PASS backup generations swap by rename and recover from an interrupted swap'
+
 }
 finally {
     foreach ($link in @(Read-LinkedPaths $work | Where-Object { $_.StartsWith($work) -and $_ -ne $work })) {
