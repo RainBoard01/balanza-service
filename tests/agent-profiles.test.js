@@ -15,6 +15,35 @@ const registration = { agentId: randomUUID(), agentToken: 'A'.repeat(43), sessio
 const ok = () => Response.json({ sessionGeneration: 1, lastHeartbeatAt: new Date().toISOString() });
 const enrolled = data => Response.json(data, { status: 201 });
 
+test('ProgramData volume is checked before vault access', async t => {
+  const source = await fs.readFile(path.join(__dirname, '../src/agent/profile-store.ps1'), 'utf8');
+  const guard = source.match(/^function Assert-FixedVolume\([^\n]+\{[\s\S]*?^\}/m)?.[0];
+  assert.ok(guard, 'missing fixed-volume guard');
+  const execute = source.slice(source.indexOf('function Execute('));
+  const beforeVault = execute.slice(0, execute.indexOf('$root = Join-Path'));
+  assert.match(beforeVault, /Assert-FixedVolume \(\[IO\.DriveInfo\]::new\(\$parent\.Root\.FullName\)\)/);
+  assert.match(guard, /-not \$drive\.IsReady/);
+  assert.match(guard, /\$drive\.DriveType -ne \[IO\.DriveType\]::Fixed/);
+  if (process.platform !== 'win32') {
+    t.diagnostic('Structural check only; synthetic PowerShell cases require Windows');
+    return;
+  }
+
+  // Run only the isolated predicate, never the service entry point or a real drive lookup.
+  const script = `${guard}
+    $ErrorActionPreference = 'Stop'
+    foreach ($kind in [Enum]::GetValues([IO.DriveType])) {
+      foreach ($ready in @($true, $false)) {
+        $accepted = $true
+        try { Assert-FixedVolume ([pscustomobject]@{ IsReady = $ready; DriveType = $kind }) }
+        catch { $accepted = $false }
+        if ($accepted -ne ($ready -and $kind -eq [IO.DriveType]::Fixed)) { exit 1 }
+      }
+    }`;
+  const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  require('node:child_process').execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script]);
+});
+
 async function fixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-'));
   t.after(() => fs.rm(dir, { recursive: true }));
@@ -46,6 +75,151 @@ async function fixture(t) {
   }
   inbox.set('production', { origin: production, code: '00001234' });
   return { agent, calls, inbox, store };
+}
+
+test('both profiles share the failed identity lookup and its next retry', async t => {
+  const { agent, store, calls, inbox } = await fixture(t);
+  const identity = store.identity;
+  let attempts = 0;
+  store.identity = async () => {
+    if (++attempts === 1) throw Error('temporary');
+    return identity();
+  };
+  const service = agent(url => url.endsWith('/register') ? enrolled(registration) : ok(), { production, training });
+  for (const expected of [{ production: 'blocked', training: 'blocked' }, { production: 'online', training: 'unlinked' }]) {
+    const pair = await Promise.all([service.tick(), service.tick()]);
+    assert.deepEqual(pair, [expected, expected]);
+    if (expected.production === 'blocked') {
+      assert.equal(attempts, 1);
+      assert.equal(inbox.size, 1);
+      assert.equal(calls.length, 0);
+    }
+  }
+  assert.equal(attempts, 2);
+  assert.equal(calls.length, 2);
+});
+
+test('missing or malformed heartbeat generation preserves the session through backoff', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { agent, calls } = await fixture(t);
+  const invalid = [undefined, null, '2', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1];
+  const service = agent(url => {
+    if (url.endsWith('/register')) return enrolled(registration);
+    return invalid.length ? Response.json({ sessionGeneration: invalid.shift(), lastHeartbeatAt: new Date().toISOString() }) : ok();
+  });
+  const total = invalid.length;
+  for (let i = 0; i < total; i++) {
+    assert.deepEqual(await service.tick(), { production: 'offline' });
+    now += 10000;
+    assert.deepEqual(await service.tick(), { production: 'offline' });
+    assert.equal(calls.length, i + 2);
+    now += 240000;
+  }
+  assert.deepEqual(await service.tick(), { production: 'online' });
+  assert.equal(calls.at(-1).headers.Authorization, `Bearer ${registration.agentToken}`);
+});
+
+test('failed restoration after outage exposes relink without waiting for backoff', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const { agent, calls, store } = await fixture(t);
+  const write = store.write;
+  const service = agent(url => {
+    if (url.endsWith('/register')) return enrolled(registration);
+    store.write = () => { throw Error('unavailable'); };
+    return new Response(null, { status: 503 });
+  });
+  assert.deepEqual(await service.tick(), { production: 'blocked' });
+  store.write = write;
+  assert.deepEqual(await service.tick(), { production: 'relink' });
+  assert.equal(calls.length, 2);
+});
+
+test('shutdown rejects new cycles until outstanding work finishes even after timeout', async t => {
+  const { agent, store, calls } = await fixture(t);
+  const intervals = new Set();
+  t.mock.method(global, 'setInterval', run => intervals.add(run) && run);
+  t.mock.method(global, 'clearInterval', run => intervals.delete(run));
+  let signal, resume;
+  const restoring = new Promise(resolve => { signal = resolve; });
+  const pause = new Promise(resolve => { resume = resolve; });
+  const write = store.write;
+  const service = agent(url => {
+    if (url.endsWith('/register')) return enrolled(registration);
+    store.write = async (...args) => {
+      signal();
+      await pause;
+      return write(...args);
+    };
+    return ok();
+  }, { production, training });
+  const tick = service.start();
+  await restoring;
+  const deadlines = [];
+  t.mock.method(global, 'setTimeout', fire => deadlines.push(fire));
+  t.mock.method(global, 'clearTimeout', () => {});
+  const drain = service.stop();
+  const repeated = service.stop();
+  const during = [service.start(), service.tick()];
+  try {
+    assert.equal(intervals.size, 0);
+    assert.equal(deadlines.length, 1);
+    assert.equal(repeated, drain);
+    deadlines[0]();
+    assert.equal(await drain, false);
+    assert.equal(service.stop(), drain);
+    const blocked = { production: 'blocked', training: 'blocked' };
+    for (const cycle of [...during, service.start(), service.tick()]) assert.deepEqual(await cycle, blocked);
+    assert.equal(intervals.size, 0);
+    assert.equal(calls.length, 2);
+  } finally {
+    resume();
+    await tick;
+    await Promise.all(during);
+  }
+  assert.equal(await service.stop(), true);
+  assert.deepEqual(await service.start(), { production: 'online', training: 'unlinked' });
+  assert.equal(intervals.size, 1);
+  assert.equal(await service.stop(), true);
+  assert.equal(intervals.size, 0);
+  assert.equal(calls.length, 3);
+});
+
+for (const timeout of [false, true]) {
+  test(`stop drains pending credential restoration, timeout=${timeout}`, async t => {
+    const { agent, store, calls } = await fixture(t);
+    let signal, resume;
+    const restoring = new Promise(resolve => { signal = resolve; });
+    const pause = new Promise(resolve => { resume = resolve; });
+    const write = store.write;
+    const service = agent(url => {
+      if (url.endsWith('/register')) return enrolled(registration);
+      store.write = async (...args) => {
+        signal();
+        await pause;
+        return write(...args);
+      };
+      return ok();
+    });
+    const tick = service.start();
+    await restoring;
+    let deadline;
+    t.mock.method(global, 'setTimeout', (fire, ms) => (deadline = { fire, ms }));
+    const clear = t.mock.method(global, 'clearTimeout', () => {});
+    const drain = service.stop();
+    try {
+      assert.equal(deadline?.ms, 15000);
+      if (timeout) {
+        deadline.fire();
+        assert.equal(await drain, false);
+      }
+    } finally { resume(); }
+    assert.deepEqual(await tick, { production: 'online' });
+    if (!timeout) assert.equal(await drain, true);
+    assert.equal(clear.mock.calls[0].arguments[0], deadline);
+    assert.equal(await service.stop(), true);
+    assert.equal(calls.length, 2);
+  });
 }
 
 test('same installation, independent concurrent sessions and restart without re-registration', async t => {
