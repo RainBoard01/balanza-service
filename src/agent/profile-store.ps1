@@ -2,6 +2,27 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 
+function Assert-InstallPath($path, $directory, $driveRoot = $false) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.PSIsContainer -ne $directory -or $item.LinkType -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'install link' }
+    $acl = Get-Acl -LiteralPath $path
+    $type = [Security.Principal.SecurityIdentifier]
+    # SYSTEM, Administrators and TrustedInstaller. Read/execute is sufficient for the service.
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if ($acl.GetOwner($type).Value -notin $trusted) { throw 'install owner' }
+    $rules = $acl.GetAccessRules($true, $true, $type)
+    if (!$rules.Count) { throw 'install acl' }
+    $unsafe = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    # Creating unrelated siblings on C:\ cannot replace the existing installation.
+    if ($driveRoot) { $unsafe = [Security.AccessControl.FileSystemRights]'DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership' }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $trusted) { continue }
+        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if ($rule.FileSystemRights -band $unsafe) { throw 'writable install' }
+    }
+}
+
 function Assert-Service {
     # Current deployment: SCM -> NSSM -> node -> this helper. A console,
     # scheduled task or another service under the same account is not enough.
@@ -11,6 +32,22 @@ function Assert-Service {
     if (!$service.ProcessId -or $service.ProcessId -ne $node.ParentProcessId -or $node.SessionId -ne 0) { throw 'service' }
     $wrapper = Get-CimInstance Win32_Process -Filter "ProcessId=$($service.ProcessId)"
     if ($wrapper.CreationDate -gt $node.CreationDate -or $node.CreationDate -gt $self.CreationDate) { throw 'parent' }
+    # Pin the default Inno Setup layout, not a directory inferred from the caller.
+    $install = 'C:\BalanzaService'
+    $nssm = "$install\nssm.exe"
+    $runtime = "$install\node.exe"
+    $entry = "$install\app\src\index.js"
+    if ($wrapper.ExecutablePath -ne $nssm -or $node.ExecutablePath -ne $runtime -or
+        $service.PathName -notin @($nssm, ('"' + $nssm + '"'))) { throw 'service image' }
+    $command = '^(?:"{0}"|{0})\s+(?:"{1}"|{1})$' -f [regex]::Escape($runtime), [regex]::Escape($entry)
+    if (!$node.CommandLine -or $node.CommandLine -notmatch $command) { throw 'entry point' }
+    Assert-InstallPath 'C:\' $true $true
+    foreach ($dir in @($install, "$install\app", "$install\app\src", "$install\app\src\agent")) {
+        Assert-InstallPath $dir $true
+    }
+    foreach ($file in @($nssm, $runtime, $entry, "$install\app\src\agent\profile-store.ps1", "$install\app\src\agent\windows-store.js", "$install\app\src\agent\index.js")) {
+        Assert-InstallPath $file $false
+    }
     foreach ($process in @($wrapper, $node)) {
         $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
         if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) { throw 'account' }
@@ -49,20 +86,34 @@ function Find-File($file) {
 function Save-File($file, $bytes, $replace) {
     $temp = Join-Path $root ([guid]::NewGuid().ToString() + '.tmp')
     $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    $published = $false
     try {
-        Assert-Private (Get-Item -LiteralPath $temp -Force)
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-    # Windows PowerShell otherwise converts $null to an empty backup path.
-    if ($replace) { [IO.File]::Replace($temp, $file, [System.Management.Automation.Language.NullString]::Value) }
-    else { [IO.File]::Move($temp, $file) }
+        try {
+            Assert-Private (Get-Item -LiteralPath $temp -Force)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        # Windows PowerShell otherwise converts $null to an empty backup path.
+        if ($replace) { [IO.File]::Replace($temp, $file, [System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temp, $file) }
+        $published = $true
+    } finally {
+        if (!$published) {
+            # Only our CreateNew file; cleanup must not mask the original error.
+            try { [IO.File]::Delete($temp) } catch {}
+        }
+    }
+}
+
+function Assert-FixedVolume($drive) {
+    if (-not $drive.IsReady -or $drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'volume' }
 }
 
 function Execute($request) {
     Assert-Service
     $parent = Get-Item -LiteralPath ([Environment]::GetFolderPath('CommonApplicationData')) -Force
     if ($parent.FullName -notmatch '^[A-Za-z]:\\ProgramData$' -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'parent' }
+    Assert-FixedVolume ([IO.DriveInfo]::new($parent.Root.FullName))
     $root = Join-Path $parent.FullName 'TrazamarAgent'
     $directory = Get-Item -LiteralPath $root -Force
     if (!$directory.PSIsContainer) { throw 'directory' }

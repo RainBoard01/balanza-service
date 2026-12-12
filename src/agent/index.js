@@ -33,8 +33,10 @@ async function json(response) {
 function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname }) {
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
+  const active = new Set();
   let identity;
   let timer;
+  let shutdown;
 
   function connection([env, origin]) {
     let running;
@@ -58,7 +60,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
 
     async function update() {
       if (duplicated || !validOrigin(origin)) return 'blocked';
-      identity ??= Promise.resolve().then(() => store.identity());
+      identity ??= Promise.resolve().then(() => store.identity()).catch(error => {
+        identity = undefined;
+        throw error;
+      });
       const installationId = await identity;
       if (!uuid(installationId)) return 'blocked';
       const saved = await store.read(env);
@@ -93,8 +98,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       // A crash or a failed write after rejection must never resurrect the bearer.
       await store.write(env, marker);
       const state = await heartbeat(registration);
-      if (state !== 'relink') await store.write(env, { ...marker, registration });
-      return state;
+      if (state === 'relink') return state;
+      await store.write(env, { ...marker, registration });
+      // A failed restoration must expose the marker on the very next tick.
+      return state === 'offline' ? offline() : state;
     }
 
     async function heartbeat({ agentToken, sessionGeneration }) {
@@ -102,9 +109,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         const response = await post('heartbeat', { version, sessionGeneration }, agentToken);
         if (response.status === 200) {
           const data = await json(response);
-          if (data?.sessionGeneration === sessionGeneration) {
+          if (!Number.isSafeInteger(data?.sessionGeneration) || data.sessionGeneration < 1) return 'offline';
+          if (data.sessionGeneration === sessionGeneration) {
             if (typeof data.lastHeartbeatAt !== 'string' || !Number.isFinite(Date.parse(data.lastHeartbeatAt))
-              || Object.keys(data).length !== 2) return offline();
+              || Object.keys(data).length !== 2) return 'offline';
             delay = 10000;
             retryAt = 0;
             return 'online';
@@ -112,34 +120,50 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         } else {
           if (![401, 403, 409].includes(response.status)) {
             await response.body?.cancel();
-            return offline();
+            return 'offline';
           }
           response.body?.cancel().catch(() => {});
         }
-      } catch { return offline(); }
+      } catch { return 'offline'; }
       return 'relink';
     }
 
     return () => {
       if (performance.now() < retryAt) return [env, 'offline'];
-      running ??= update().catch(() => 'blocked').finally(() => { running = undefined; });
+      if (!running) {
+        running = update().catch(() => 'blocked').finally(() => {
+          active.delete(running);
+          running = undefined;
+        });
+        active.add(running);
+      }
       return running.then(state => [env, state]);
     };
   }
 
   const connections = profiles.map(connection);
   async function tick() {
+    if (shutdown) return Object.fromEntries(profiles.map(([env]) => [env, 'blocked']));
     return Object.fromEntries(await Promise.all(connections.map(run => run())));
   }
   return {
     tick,
     start() {
+      if (shutdown && active.size) return tick();
+      shutdown = undefined;
       if (!timer) timer = setInterval(tick, 10000);
       return tick();
     },
     stop() {
+      if (shutdown) return active.size ? shutdown : Promise.resolve(true);
       clearInterval(timer);
       timer = undefined;
+      let deadline;
+      shutdown = active.size ? Promise.race([
+        Promise.all(active).then(() => true),
+        new Promise(resolve => { deadline = setTimeout(() => resolve(false), 15000); }),
+      ]).finally(() => clearTimeout(deadline)) : Promise.resolve(true);
+      return shutdown;
     },
   };
 }
