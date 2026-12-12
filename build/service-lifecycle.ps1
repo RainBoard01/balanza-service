@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 # 37 config.json missing or unsafe (nothing changed), 38 migration failed after the move (previous restored
 # and started), 39 installer-only (unsafe {app}), 40 previous version restored but its start was not confirmed (start stays
 # auto), 41 previous version could not be restored, the marked new root is kept, 42 undo failed while the service is still
-# running (start disabled), 1 other. 26 is retired.
+# running (start disabled), 43 as 41 but the service is not running, 44 as 42 but start could NOT be disabled, 1 other. 26 is retired.
 # Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
@@ -663,15 +663,25 @@ function Resolve-PendingMigration($Root, $BackupDir) {
     if ((Read-ServiceStatus) -eq 'Running') { Stop-ForPhase 'Prepare' }
     try { Undo-Migration $Root $BackupDir | Out-Null }
     catch {
-        if ((Get-FailureCode $_) -eq 30 -and (Read-ServiceStatus) -eq 'Running') { Stop-Lifecycle 42 'undo failed, service still running, start disabled' }
+        if ((Get-FailureCode $_) -eq 30 -and (Read-ServiceStatus) -eq 'Running') {
+            if ($script:DisableFailed) { Stop-Lifecycle 44 'undo failed, service running from an unverified root, start NOT disabled (DISABLE FAILED)' }
+            Stop-Lifecycle 42 'undo failed, service still running, start disabled'
+        }
         throw
     }
 }
 # The root cannot be verified or the previous tree cannot be put back: the service must not start from it.
 # Never nssm from the folder, never start; an administrator inspects the folder named in the log and re-runs the installer.
 function Stop-Disabled([string]$Detail) {
-    try { Disable-ServiceStart; $note = 'service disabled' } catch { $note = 'DISABLE FAILED' }
+    $script:DisableFailed = $false
+    try { Disable-ServiceStart; $note = 'service disabled' } catch { $script:DisableFailed = $true; $note = 'DISABLE FAILED' }
     Stop-Lifecycle 30 "$Detail; $note"
+}
+# Disabled start mode and a marker for this root: the marker's FileId is the identity the root must still have.
+function Restore-MarkedServiceStart($Root, $BackupDir) {
+    if ((Read-ServiceStartMode) -ne 'Disabled') { return }
+    $marker = @(Read-StateFile $BackupDir 'marker.txt')
+    if ($marker.Count -eq 2 -and $marker[1] -ieq $Root) { Restore-ServiceStart $Root $marker[0] }
 }
 # Start is re-enabled only when the root is the verified tree again (identity of the previous tree or of the marked root).
 function Restore-ServiceStart($Root, $Identity) {
@@ -696,8 +706,14 @@ function Restore-Previous($Root, $ServiceSid, $BackupDir) {
         }
     } catch { if ((Get-FailureCode $_) -notin 30, 42) { Stop-Disabled 'rollback failed' }; throw }
     try { Invoke-Nssm start BalanzaService; Confirm-Running }
-    catch { if ($undone -ne 'kept') { Stop-Lifecycle 40 'previous version restored, start not confirmed' } }
-    if ($undone -eq 'kept') { Stop-Lifecycle 41 'previous version missing, marked root kept' }
+    catch {
+        Write-LifecycleLog "START failed $($_.Exception.Message)"
+        if ($undone -ne 'kept') { Stop-Lifecycle 40 'previous version restored, start not confirmed' }
+    }
+    if ($undone -eq 'kept') {
+        try { $state = Read-ServiceStatus } catch { $state = 'Unknown' }
+        Stop-Lifecycle $(if ($state -eq 'Running') { 41 } else { 43 }) "previous version missing, marked root kept, service $state"
+    }
 }
 # Prepare stopped (or failed to stop) the service but the previous tree is in place: the service is brought back to
 # Running, with the given code when it is and 34 when that cannot be confirmed.
@@ -827,7 +843,7 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
             # An interrupted migration is undone first; the station then migrates again from its old tree.
             Resolve-PendingMigration $Root $BackupDir
             if (!(Test-FastPath $Root $sid $BackupDir)) { return Invoke-Migration $Root $sid $BackupDir }
-            Restore-ServiceStart $Root (Read-NodeIdentity $Root).Key
+            Restore-MarkedServiceStart $Root $BackupDir
             # Marked and safe: upgrade in place, no ACL change and no rename. Binaries are copied into files.new,
             # verified and swapped in, all before anything is stopped.
             try {
@@ -863,7 +879,7 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
     if ($Phase -eq 'Upgrade') {
         try {
             # A start mode left disabled by an earlier safe failure is re-enabled only once the root is proven ours.
-            if (Test-MarkerMatch $Root $BackupDir) { Restore-ServiceStart $Root (Read-NodeIdentity $Root).Key }
+            Restore-MarkedServiceStart $Root $BackupDir
             Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root
             Set-MigrationPhase $Root $BackupDir 'healthy'; Complete-Migration $Root $BackupDir; return 0
         } catch { }

@@ -56,7 +56,7 @@ function Read-TreeSecurity($Root) {
 }
 # A folder name maps to what the real adapters report: FileId key, reparse flag and final path.
 function Node($key, $final = 'C:\Scale', $reparse = $false) { [pscustomobject]@{ Key = $key; Reparse = $reparse; Final = $final } }
-function Read-NodeIdentity($Path) { $script:nodes[$Path] }
+function Read-NodeIdentity($Path) { $script:identityReads++; $script:nodes[$Path] }
 function Open-PinnedDirectory($Path, $ForRename = $true) { Record 'pin'; if ($script:pinFails) { throw 'open failed 32' }; New-Object IO.MemoryStream }
 function Read-PinnedIdentity($Handle) { $script:nodes['C:\Scale'] }
 function Move-Pinned($Handle, $To) {
@@ -145,7 +145,7 @@ function Reset-State {
     $script:pending = $false; $script:afterRemove = 1060; $script:afterStop = 'Running'; $script:waits = 0
     $script:HealthSamples = 1; $script:MoveAttempts = 2; $script:RemovalAttempts = 3; $script:healthIndex = 0; $script:health = @(Sample)
     $script:rootState = 'Empty'; $script:backupState = 'Empty'; $script:backupTree = $safeTree; $script:logLines = @()
-    $script:state = @{}; $script:nodes = @{ 'C:\Scale' = (Node '1|100') }; $script:pinFails = $false; $script:renameResult = 0; $script:phases = @(); $script:moveResult = 0; $script:moveBackResult = 0; $script:startMode = 'Auto'
+    $script:state = @{}; $script:nodes = @{ 'C:\Scale' = (Node '1|100') }; $script:pinFails = $false; $script:renameResult = 0; $script:phases = @(); $script:identityReads = 0; $script:moveResult = 0; $script:moveBackResult = 0; $script:startMode = 'Auto'
     $script:squat = $false; $script:configFail = $false; $script:configText = '{"server":{"port":1337}}'; $script:treeSid = $null
     $script:paths = @{ ImagePath = '"C:\Scale\nssm.exe"'; Application = 'C:\Scale\node.exe'; AppDirectory = 'C:\Scale\app'; ObjectName = 'LocalSystem' }
     $script:tree = $unsafeTree
@@ -313,6 +313,23 @@ Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); Check Roll
 # ---- A4: a backup folder that is not safe is named in the log; the code stays 20 ----
 Reset-State; $backupTree = $unsafeTree; Check Prepare 20 'bverify'
 if ($logLines[-1] -ne 'LC20 backup folder C:\Backup') { throw "backup folder log: $($logLines[-1])" }
+
+# ---- AG-04d follow-up: 41 kept and running, 43 kept and NOT running (start failure logged), 44 undo failed and start could not be disabled ----
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); Check Rollback 41 'rollback-stop,write-intent,start,running'
+if ($logLines[-1] -ne 'LC41 previous version missing, marked root kept, service Running') { throw "41 line: $($logLines[-1])" }
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); $afterStop = 'Stopped'; Check Rollback 43 'rollback-stop,write-intent,start,running'
+if ($logLines[-1] -ne 'LC43 previous version missing, marked root kept, service Stopped') { throw "43 line: $($logLines[-1])" }
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); $afterStop = 'Stopped'; $fail = 'start'; Check Rollback 43 'rollback-stop,write-intent,start'
+if ($logLines -notcontains 'START failed Simulated failure') { throw "start detail not logged: $logLines" }
+Reset-State; Set-Interrupted $false; $moveResult = 5; $fail = 'disable'; Check Prepare 44 'bverify,stop,stopped,move-back,move-back,disable'
+if ($startMode -ne 'Auto' -or $logLines[-1] -notmatch 'start NOT disabled \(DISABLE FAILED\)$') { throw "44 line: $($logLines[-1])" }
+# Upgrade re-enable: no identity read while start is enabled; one read, against the marker's FileId, when it is disabled.
+Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Upgrade 0 'verify,start,running,health,write-intent,write-intent'
+if ($identityReads) { throw "identity read on a healthy upgrade: $identityReads" }
+Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; Check Upgrade 0 'verify,enable,start,running,health,write-intent,write-intent'
+if ($identityReads -ne 1) { throw "identity reads: $identityReads" }
+Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; $state['marker.txt'] = @('1|999', 'C:\Scale')
+Check Upgrade 29 "verify,rollback-stop,move-new,move-back,enable,$undone,start,running"
 
 # ---- Install root guard: drive roots, 'C:', shares and system folders stop everything first ----
 if ((Get-InstallRoot 'c:\scale\.\') -ne 'c:\scale' -or (Get-InstallRoot 'C:\Program Files\BalanzaService') -ne 'C:\Program Files\BalanzaService') { throw 'Get-InstallRoot' }
