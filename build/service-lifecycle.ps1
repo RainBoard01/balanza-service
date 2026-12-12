@@ -7,7 +7,8 @@ $ErrorActionPreference = 'Stop'
 # 27 ACL or binary backup failed (nothing changed), 28 non-empty folder without service,
 # 29 upgrade failed and the previous version was restored and started, 30 rollback failed,
 # 31 uninstall helper hash mismatch (raised by installer.iss), 32 install root is a drive, share or
-# system folder, 1 other.
+# system folder, 33 Prepare could not stop the service and it was resumed (files untouched, ACL stays
+# hardened), 34 same, but the service could not be confirmed Running, 1 other.
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
     return $LASTEXITCODE
@@ -39,6 +40,36 @@ function Stop-RegisteredService {
     Wait-Service 'Stopped'
 }
 function Confirm-Running { Wait-Service 'Running' }
+function Read-ServiceStatus {
+    $service = Get-Service -Name BalanzaService -ErrorAction Stop
+    try { return [string]$service.Status } finally { $service.Dispose() }
+}
+function Wait-HealthInterval { Start-Sleep -Seconds 1 }
+# One health sample. Child identifies the node.exe NSSM supervises (PID and creation time), so a crash
+# loop shows as a change even though the service stays Running. Listening is $null when config.json has
+# no usable server.port bound to loopback or to all addresses.
+function Read-ServiceHealth($Root) {
+    $health = [pscustomobject]@{ Status = ''; Child = $null; Listening = $null }
+    $service = Get-Service -Name BalanzaService -ErrorAction Stop
+    try { $health.Status = [string]$service.Status } finally { $service.Dispose() }
+    $supervisor = Get-CimInstance -ClassName Win32_Service -Filter "Name='BalanzaService'"
+    if ($supervisor -and $supervisor.ProcessId) {
+        $child = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($supervisor.ProcessId) AND Name='node.exe'") | Select-Object -First 1
+        if ($child) { $health.Child = "$($child.ProcessId):$($child.CreationDate.Ticks)" }
+    }
+    $port = 0
+    try {
+        $config = Get-Content -Raw -LiteralPath "$Root\app\config.json" | ConvertFrom-Json
+        if ([string]$config.server.host -in '', '127.0.0.1', '0.0.0.0') { $port = [int]$config.server.port }
+    } catch { }
+    if ($port -ge 1 -and $port -le 65535) {
+        $client = [Net.Sockets.TcpClient]::new()
+        try { $health.Listening = $client.ConnectAsync('127.0.0.1', $port).Wait(1000) -and $client.Connected }
+        catch { $health.Listening = $false }
+        finally { $client.Dispose() }
+    }
+    return $health
+}
 # A failed start can leave any status, so stop whatever is there and wait for Stopped.
 function Stop-ServiceForRollback {
     $service = Get-Service -Name BalanzaService -ErrorAction Stop
@@ -168,20 +199,45 @@ function Backup-InstallAcl($Root, $Dir) {
     return $file
 }
 # Latest generation only, inside the protected backup folder; READY marks a complete copy.
+# The new copy is built in files.new and replaces files only through Publish-InstallBackup, so a
+# broken source or an interrupted copy never deletes the last good generation.
 function Backup-InstallFiles($Root, $Dir) {
     $target = Join-Path $Dir 'files'
-    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    New-Item -ItemType Directory -Path $target | Out-Null
+    $stage = Join-Path $Dir 'files.new'
+    # An interrupted swap leaves the last good copy in files.old.
+    if (!(Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath "$Dir\files.old")) {
+        Rename-Item -LiteralPath "$Dir\files.old" -NewName 'files'
+    }
+    # Fail closed before anything is written: a required part is missing from the current tree.
+    foreach ($part in $InstallParts) {
+        if (!(Test-Path -LiteralPath "$Root\$part") -and $part -notin $OptionalParts) { throw "Missing $part" }
+    }
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    New-Item -ItemType Directory -Path $stage | Out-Null
     $done = @()
     foreach ($part in $InstallParts) {
         if (!(Test-Path -LiteralPath "$Root\$part") -and $part -in $OptionalParts) { continue }
-        $to = Join-Path $target $part
+        $to = Join-Path $stage $part
         New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
         Copy-Item -LiteralPath "$Root\$part" -Destination $to -Recurse -Force
         $done += $part
     }
     # READY lists the parts that were backed up.
-    Set-Content -LiteralPath "$target\READY" -Value $done -Encoding ASCII
+    Set-Content -LiteralPath "$stage\READY" -Value $done -Encoding ASCII
+    foreach ($part in $InstallParts) {
+        if ($part -in $done) { if (!(Test-Path -LiteralPath "$stage\$part")) { throw "Incomplete copy $part" } }
+        elseif ($part -notin $OptionalParts) { throw "Missing $part" }
+    }
+}
+# Swap the verified files.new in by rename; the old generation is deleted only after the swap.
+function Publish-InstallBackup($Dir) {
+    $target = Join-Path $Dir 'files'
+    $old = Join-Path $Dir 'files.old'
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+    if (Test-Path -LiteralPath $target) { Rename-Item -LiteralPath $target -NewName 'files.old' }
+    try { Rename-Item -LiteralPath "$Dir\files.new" -NewName 'files' }
+    catch { if (Test-Path -LiteralPath $old) { Rename-Item -LiteralPath $old -NewName 'files' }; throw }
+    try { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force } } catch { }
 }
 function Restore-InstallFiles($Root, $Dir) {
     $source = Join-Path $Dir 'files'
@@ -224,6 +280,9 @@ $TrustedSids = @('S-1-5-18', $AdminSid, 'S-1-5-80-956008885-3418522649-183103804
 # Same allowlist as src/agent/profile-store.ps1: SYSTEM, Administrators and TrustedInstaller write;
 # everyone else reads. Applied to the root and inherited by the tree.
 $RootSddl = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+# After Confirm-Running the service must stay Running for this many one-second samples with the same
+# child process; a configured loopback port must accept connections at the end.
+$HealthSamples = 20
 function Stop-Lifecycle([int]$Code, [string]$Detail) {
     Write-LifecycleLog "LC$Code $Detail"
     throw "LC$Code"
@@ -318,10 +377,11 @@ function Protect-AndVerify($Root, $ServiceSid, $BackupDir, $WithFiles = $false) 
         Protect-Install $Root $ServiceSid
         Assert-SafeTree $Root $ServiceSid
         if ($WithFiles) {
-            # Copy the binaries into the protected folder and verify it, before anything is stopped.
+            # Copy the binaries into files.new, verify it, then swap it in; all before anything is stopped.
             $failure = 27
             Backup-InstallFiles $Root $BackupDir
-            Assert-SafeTree (Join-Path $BackupDir 'files') ''
+            Assert-SafeTree (Join-Path $BackupDir 'files.new') ''
+            Publish-InstallBackup $BackupDir
         }
     } catch {
         $detail = "hardening $Root"
@@ -337,6 +397,35 @@ function Restore-Previous($Root, $BackupDir) {
         Invoke-Nssm start BalanzaService
         Confirm-Running
     } catch { Stop-Lifecycle 30 'rollback failed' }
+}
+# Prepare could not stop the service. Nothing was copied over yet and the hardened ACL stays (restoring
+# the original would reopen the unsafe state), so the service is brought back to Running: 33 when it is,
+# 34 when that cannot be confirmed.
+function Resume-AfterFailedStop {
+    try {
+        if ((Read-ServiceStatus) -ne 'Running') { Stop-ServiceForRollback; Invoke-Nssm start BalanzaService }
+        Confirm-Running
+    } catch { Stop-Lifecycle 34 'stop failed and service not confirmed running' }
+    Stop-Lifecycle 33 'stop failed, service resumed'
+}
+# The service is Running; it must stay so, with the same child and a listening port, for the whole window.
+function Confirm-Healthy($Root) {
+    $child = $null
+    $listening = $null
+    for ($i = 0; $i -lt $HealthSamples; $i++) {
+        Wait-HealthInterval
+        $sample = Read-ServiceHealth $Root
+        if ($sample.Status -ne 'Running') { Fail-Health "status $($sample.Status)" }
+        if ($child -and $sample.Child -ne $child) { Fail-Health 'child process restarted' }
+        if (!$child) { $child = $sample.Child }
+        $listening = $sample.Listening
+    }
+    if (!$child) { Fail-Health 'no child process' }
+    if ($listening -eq $false) { Fail-Health 'port not listening' }
+}
+function Fail-Health($Detail) {
+    Write-LifecycleLog "HEALTH $Detail"
+    throw 'unhealthy'
 }
 function Initialize-FreshRoot($Root, $BackupDir) {
     $Root = Get-InstallRoot $Root
@@ -367,10 +456,21 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         if ($Phase -eq 'Prepare') { Protect-AndVerify $Root $sid $BackupDir $true | Out-Null }
         else { Assert-SafeTree $Root $sid }
         if ($Phase -in 'Prepare','Uninstall','Restart') {
-            Stop-RegisteredService
+            try { Stop-RegisteredService }
+            catch {
+                $stopError = $_
+                # 23 means the status was never acted on: nothing to resume.
+                if ($Phase -eq 'Prepare' -and (Get-FailureCode $stopError) -ne 23) { Resume-AfterFailedStop }
+                throw $stopError
+            }
             if ($Phase -eq 'Uninstall') {
                 Invoke-Nssm remove BalanzaService confirm
-                if (Test-RegisteredService) { Stop-Lifecycle 23 'service still registered' }
+                # 1072: marked for deletion, SCM removes it when the last handle closes. The removal succeeded.
+                switch (Read-ServiceCode) {
+                    1060 { }
+                    1072 { Write-LifecycleLog 'service marked for deletion' }
+                    default { Stop-Lifecycle 23 'service still registered' }
+                }
             }
             if ($Phase -ne 'Restart') { return 0 }
         }
@@ -388,7 +488,7 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         Invoke-Nssm set BalanzaService AppRotateBytes 1048576
     }
     if ($Phase -eq 'Upgrade') {
-        try { Invoke-Nssm start BalanzaService; Confirm-Running; return 0 } catch { }
+        try { Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root; return 0 } catch { }
         Restore-Previous $Root $BackupDir
         Stop-Lifecycle 29 'upgrade rolled back'
     }

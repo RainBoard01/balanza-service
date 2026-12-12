@@ -58,20 +58,30 @@ function Protect-Install($Root, $ServiceSid) {
     if (!$script:stillUnsafe) { $script:tree = $safeTree }
 }
 function Backup-InstallFiles($Root, $Dir) { Record 'files' }
+function Publish-InstallBackup($Dir) { Record 'publish' }
 function Restore-InstallFiles($Root, $Dir) { Record 'restore-files' }
 function Stop-ServiceForRollback { Record 'rollback-stop' }
 function Restore-InstallAcl($Root, $File) { Record 'restore'; $script:tree = $unsafeTree }
 function Invoke-Nssm {
     Record $args[0]
-    if ($args[0] -eq 'remove' -and !$script:pending) { $script:code = 1060 }
+    if ($args[0] -eq 'remove' -and !$script:pending) { $script:code = $script:afterRemove }
 }
 function Stop-RegisteredService {
     if (Test-NeedsStop $script:status) { Record 'stop' }
     Record 'stopped'
 }
 function Confirm-Running { Record 'running' }
+function Read-ServiceStatus { $script:afterStop }
+function Wait-HealthInterval { }
+function Read-ServiceHealth($Root) {
+    Record 'health'
+    $sample = $script:health[[Math]::Min($script:healthIndex, $script:health.Count - 1)]
+    $script:healthIndex++
+    $sample
+}
 
 # ---- Builders and checks ----
+function Sample($status = 'Running', $child = '10:1', $listening = $true) { [pscustomobject]@{ Status = $status; Child = $child; Listening = $listening } }
 $RX = 0x1200A9; $Modify = 0x1301BF; $Full = 0x1F01FF
 function Rule($sid, $rights, $type = 'Allow', $flags = 0) {
     @{ IdentityReference = @{ Value = $sid }; FileSystemRights = $rights; AccessControlType = $type; PropagationFlags = $flags }
@@ -100,7 +110,8 @@ $unsafeTree = @((Entry 'S-1-5-32-544' @($trusted, $admins, (Rule 'S-1-5-11' $Mod
 function Reset-State {
     $script:code = 0; $script:status = 'Running'; $script:fail = @(); $script:failOnce = @(); $script:unsafeBackup = $false; $script:failWith = $null
     $script:links = @(); $script:hardLinks = @(); $script:hardUnreadable = $false; $script:denied = $false; $script:unreadableTree = $false; $script:stillUnsafe = $false
-    $script:pending = $false; $script:rootState = 'Empty'; $script:hardenSid = ''; $script:logLines = @()
+    $script:pending = $false; $script:afterRemove = 1060; $script:afterStop = 'Running';
+    $script:HealthSamples = 1; $script:healthIndex = 0; $script:health = @(Sample); $script:rootState = 'Empty'; $script:hardenSid = ''; $script:logLines = @()
     $script:paths = @{ ImagePath = '"C:\Scale\nssm.exe"'; Application = 'C:\Scale\node.exe'; AppDirectory = 'C:\Scale\app'; ObjectName = 'LocalSystem' }
     $script:tree = $unsafeTree
 }
@@ -140,18 +151,26 @@ Expect-Code 24 { throw [System.TimeoutException]::new('x') }
 
 # ---- Prepare with a registered service: harden and verify before any stop ----
 Reset-State
-Check Prepare 0 'backup,harden,verify,files,verify,stop,stopped' 'c:\scale\.\'
+Check Prepare 0 'backup,harden,verify,files,verify,publish,stop,stopped' 'c:\scale\.\'
 if ($hardenSid -ne 'S-1-5-18') { throw 'LocalSystem sid' }
-$paths.ObjectName = '.\svc'; Check Prepare 0 'backup,harden,verify,files,verify,stop,stopped'
+$paths.ObjectName = '.\svc'; Check Prepare 0 'backup,harden,verify,files,verify,publish,stop,stopped'
 if ($hardenSid -ne $svc) { throw 'service sid' }
-Reset-State; $status = 'Stopped'; Check Prepare 0 'backup,harden,verify,files,verify,stopped'
+Reset-State; $status = 'Stopped'; Check Prepare 0 'backup,harden,verify,files,verify,publish,stopped'
 Reset-State; $stillUnsafe = $true; Check Prepare 25 'backup,harden,verify,restore'
 Reset-State; $unreadableTree = $true; Check Prepare 25 'backup,harden,verify,restore'
 Reset-State; $fail = 'harden'; Check Prepare 25 'backup,harden,restore'
 Reset-State; $fail = 'backup'; Check Prepare 27 'backup'
 Reset-State; $stillUnsafe = $true; $fail = 'restore'; Check Prepare 26 'backup,harden,verify,restore'
-Reset-State; $fail = 'stopped'; $failWith = [System.TimeoutException]::new('x'); Check Prepare 24 'backup,harden,verify,files,verify,stop,stopped'
-Reset-State; $fail = 'stop'; Check Prepare failure 'backup,harden,verify,files,verify,stop'
+$prepared = 'backup,harden,verify,files,verify,publish'
+
+# ---- Prepare cannot stop the service: files untouched, ACL stays hardened (no restore), service resumed (33) or 34 ----
+Reset-State; $fail = 'stopped'; $failWith = [System.TimeoutException]::new('x'); $afterStop = 'StopPending'
+Check Prepare 33 "$prepared,stop,stopped,rollback-stop,start,running"
+Reset-State; $failOnce = 'stopped'; $afterStop = 'Stopped'; Check Prepare 33 "$prepared,stop,stopped,rollback-stop,start,running"
+Reset-State; $fail = 'stop'; Check Prepare 33 "$prepared,stop,running"
+Reset-State; $failOnce = 'stopped'; $fail = 'start'; $afterStop = 'Stopped'; Check Prepare 34 "$prepared,stop,stopped,rollback-stop,start"
+Reset-State; $failOnce = 'stopped'; $fail = 'rollback-stop'; $afterStop = 'StopPending'; Check Prepare 34 "$prepared,stop,stopped,rollback-stop"
+Reset-State; $fail = @('stop', 'running'); Check Prepare 34 "$prepared,stop,running"
 Reset-State; $links = @('C:\Scale\app\junction'); Check Prepare 21 ''
 Reset-State; $hardLinks = @('C:\Scale\app\x'); Check Prepare 21 ''
 if ($logLines[-1] -ne 'LC21 hard link C:\Scale\app\x') { throw "log line: $($logLines[-1])" }
@@ -167,9 +186,10 @@ foreach ($name in 'ImagePath', 'Application', 'AppDirectory') {
 }
 Reset-State; $denied = $true; Check Prepare 22 ''
 Reset-State; $code = 5; Check Prepare 23 ''
-Reset-State; $status = 'Unknown'; Check Prepare 23 'backup,harden,verify,files,verify'
+Reset-State; $status = 'Unknown'; Check Prepare 23 'backup,harden,verify,files,verify,publish'
 
 Reset-State; $fail = 'files'; Check Prepare 27 'backup,harden,verify,files,restore'
+Reset-State; $fail = 'publish'; Check Prepare 27 'backup,harden,verify,files,verify,publish,restore'
 Reset-State; $unsafeBackup = $true; Check Prepare 27 'backup,harden,verify,files,verify,restore'
 Reset-State; $fail = @('files', 'restore'); Check Prepare 26 'backup,harden,verify,files,restore'
 
@@ -198,7 +218,7 @@ Reset-State; $tree = $safeTree; Check Fresh 23 ''
 
 # ---- Other phases with a registered service verify the tree and never harden ----
 Reset-State; $tree = $safeTree
-Check Upgrade 0 'verify,start,running'
+Check Upgrade 0 'verify,start,running,health'
 Check Restart 0 'verify,stop,stopped,start,running'
 Check Uninstall 0 'verify,stop,stopped,remove'
 $code = 0; $status = 'Stopped'; Check Restart 0 'verify,stopped,start,running'
@@ -212,6 +232,27 @@ Reset-State; $tree = $safeTree; $fail = 'start'; Check Restart failure 'verify,s
 Reset-State; $tree = $safeTree; $fail = 'running'; Check Upgrade 30 'verify,start,running,rollback-stop,restore-files,start,running'
 Reset-State; $tree = $safeTree; $fail = 'remove'; Check Uninstall failure 'verify,stop,stopped,remove'
 Reset-State; $tree = $safeTree; $pending = $true; Check Uninstall 23 'verify,stop,stopped,remove'
+# 1072 after nssm remove: marked for deletion, the removal succeeded; any other code is still a failure.
+Reset-State; $tree = $safeTree; $afterRemove = 1072; Check Uninstall 0 'verify,stop,stopped,remove'
+if ($logLines[-1] -ne 'service marked for deletion') { throw "log line: $($logLines[-1])" }
+Reset-State; $tree = $safeTree; $afterRemove = 5; Check Uninstall 23 'verify,stop,stopped,remove'
+
+# ---- Application health after Confirm-Running: a crash loop or a dead port rolls back (29, or 30 if that fails) ----
+$rolledBack = 'rollback-stop,restore-files,start,running'
+Reset-State; $tree = $safeTree; $HealthSamples = 3; Check Upgrade 0 'verify,start,running,health,health,health'
+Reset-State; $tree = $safeTree; $HealthSamples = 3; $health = @((Sample 'Running' $null $false), (Sample), (Sample)); Check Upgrade 0 'verify,start,running,health,health,health'
+Reset-State; $tree = $safeTree; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $null)); Check Upgrade 0 'verify,start,running,health,health'
+Reset-State; $tree = $safeTree; $HealthSamples = 3; $health = @((Sample 'Running' '10:1'), (Sample 'Running' '11:2'), (Sample 'Running' '12:3'))
+Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+if ($logLines -notcontains 'HEALTH child process restarted') { throw "health log: $logLines" }
+Reset-State; $tree = $safeTree; $HealthSamples = 3; $health = @((Sample), (Sample 'Running' $null), (Sample)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+Reset-State; $tree = $safeTree; $HealthSamples = 3; $health = @((Sample), (Sample 'Stopped'), (Sample)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+Reset-State; $tree = $safeTree; $HealthSamples = 2; $health = @((Sample 'Running' $null)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+Reset-State; $tree = $safeTree; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $false)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+if ($logLines -notcontains 'HEALTH port not listening') { throw "health log: $logLines" }
+Reset-State; $tree = $safeTree; $fail = 'health'; Check Upgrade 29 "verify,start,running,health,$rolledBack"
+Reset-State; $tree = $safeTree; $HealthSamples = 2; $health = @((Sample), (Sample 'Running' '11:2')); $fail = 'restore-files'
+Check Upgrade 30 'verify,start,running,health,health,rollback-stop,restore-files'
 foreach ($phase in 'Upgrade', 'Restart', 'Uninstall') { Reset-State; Check $phase 20 'verify' }
 Reset-State; $links = @('C:\Scale\logs'); Check Restart 21 ''
 Reset-State; $code = 1060; Check Uninstall 0 ''
