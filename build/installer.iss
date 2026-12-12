@@ -186,7 +186,7 @@ begin
       '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Result := Code;
   // Una actualizacion ya revertida (o que no pudo revertirse) no se repite en DeinitializeSetup.
-  if (Phase = 'Upgrade') and ((Result = 29) or (Result = 30) or (Result = 40) or (Result = 41)) then
+  if (Phase = 'Upgrade') and ((Result = 29) or (Result = 30) or (Result = 40) or (Result = 41) or (Result = 43)) then
     Prepared := False;
 end;
 
@@ -232,8 +232,10 @@ begin
     38: Result := 'La migracion fallo despues de mover la carpeta. Se restauro la instalacion anterior y el servicio esta en ejecucion.';
     39: Result := 'La carpeta de instalacion contiene comillas, % o caracteres de control, que no se admiten. Elija otra carpeta.';
     40: Result := 'La actualizacion fallo y se restauro la version anterior, pero el servicio no confirmo el arranque a tiempo o esta lento. El inicio automatico se conserva; revise BalanzaService en services.msc y los registros.';
-    41: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior (falta la carpeta .old-<id>); se conserva la version nueva, que el ayudante creo y verifico. Revise el estado de BalanzaService y %ProgramData%\BalanzaService-backup\intent.txt.';
+    41: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior (falta la carpeta .old-<id>); se conserva la version nueva, que el ayudante creo y verifico, y el servicio esta en ejecucion. Revise el estado de BalanzaService y %ProgramData%\BalanzaService-backup\intent.txt.';
     42: Result := 'No se pudo restaurar la version anterior de una actualizacion interrumpida. Por seguridad el inicio de BalanzaService se deshabilito, pero el servicio sigue en ejecucion. Un administrador debe revisar la carpeta de instalacion y las carpetas .old-<id> o .new-<id> y volver a ejecutar el instalador (docs/installer-upgrade.md).';
+    43: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior (falta la carpeta .old-<id>); se conserva la version nueva, pero el servicio NO esta en ejecucion. Revise BalanzaService en services.msc, inicielo si corresponde y consulte %ProgramData%\BalanzaService-backup\intent.txt.';
+    44: Result := 'ATENCION: no se pudo restaurar la version anterior, BalanzaService sigue en ejecucion desde una carpeta no verificada y NO se pudo deshabilitar su inicio. Un administrador debe actuar de inmediato: detener y deshabilitar el servicio en services.msc y revisar la carpeta de instalacion y las carpetas .old-<id> o .new-<id> (docs/installer-upgrade.md).';
   else
     Result := 'No se pudo completar la operacion sobre BalanzaService.';
   end;
