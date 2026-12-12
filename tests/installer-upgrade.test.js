@@ -45,7 +45,7 @@ test('decision block passes the PowerShell mock guard (PowerShell -match is case
 });
 
 test('Prepare migrates unless the marker, safe tree and no links allow an in-place upgrade; nothing is hardened in place', () => {
-	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Open-BackupDir \$BackupDir[\s\S]+Undo-Migration \$Root \$BackupDir \| Out-Null[\s\S]+Test-FastPath \$Root \$sid \$BackupDir\)\) \{ return Invoke-Migration[\s\S]+Backup-InstallFiles[\s\S]+Stop-ForPhase \$Phase/);
+	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Open-BackupDir \$BackupDir[\s\S]+Resolve-PendingMigration \$Root \$BackupDir[\s\S]+Test-FastPath \$Root \$sid \$BackupDir\)\) \{ return Invoke-Migration[\s\S]+Backup-InstallFiles[\s\S]+Stop-ForPhase \$Phase/);
 	assert.match(lifecycle, /function Test-FastPath[\s\S]+Test-MarkerMatch[\s\S]+Assert-NoLinks \$Root\s+Assert-SafeTree \$Root \$ServiceSid/);
 	assert.match(lifecycle, /function Test-MarkerMatch[\s\S]+\$marker\[0\] -eq \$id\.Key -and \$marker\[1\] -ieq \$Root -and \$id\.Final -ieq \$Root/);
 	assert.match(lifecycle, /\$BackupDir = \(Join-Path \$env:ProgramData 'BalanzaService-backup'\)/);
@@ -59,6 +59,30 @@ test('Prepare migrates unless the marker, safe tree and no links allow an in-pla
 	// Remove-Item only deletes a single state file or one node of the reparse-refusing walker.
 	assert.doesNotMatch(lifecycle, /Copy-Item/);
 	assert.equal((lifecycle.match(/Remove-Item/g) || []).length, 2);
+});
+
+test('an unverifiable or un-undoable root never starts: sc.exe disables it, nothing starts, the next Prepare recovers (B1, A1, A2, A4)', () => {
+	const decisions = decisionsOf();
+	const disabled = decisions.match(/function Stop-Disabled[\s\S]+?\n\}\n/)[0];
+	assert.match(disabled, /Disable-ServiceStart[\s\S]+DISABLE FAILED[\s\S]+Stop-Lifecycle 30/);
+	assert.doesNotMatch(disabled, /Invoke-Nssm|start BalanzaService/);
+	assert.match(serviceOf(), /function Disable-ServiceStart \{\s+& "\$env:SystemRoot\\System32\\sc\.exe" config BalanzaService start= disabled/);
+	assert.match(serviceOf(), /function Enable-ServiceStart \{\s+& "\$env:SystemRoot\\System32\\sc\.exe" config BalanzaService start= auto/);
+	const undo = decisions.match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
+	assert.match(undo, /Test-MarkerMatch \$Root \$BackupDir[\s\S]+previous tree not found, see \$BackupDir\\intent\.txt[\s\S]+Restore-ServiceStart \$Root \$intent\.Key[\s\S]+catch \{ Stop-Disabled/);
+	assert.doesNotMatch(undo, /Stop-Lifecycle 30|Invoke-Nssm/);
+	assert.match(decisions, /function Restore-Previous[\s\S]+catch \{ if \(\(Get-FailureCode \$_\) -ne 30\) \{ Stop-Disabled 'rollback failed' \}; throw \}/);
+	assert.match(decisions, /function Restore-ServiceStart[\s\S]+-ne 'Disabled'[\s\S]+\$found\.Key -ne \$Identity[\s\S]+Enable-ServiceStart/);
+	assert.match(decisions, /function Resolve-PendingMigration[\s\S]+Read-ServiceStatus\) -eq 'Running' -and \(Test-MarkerMatch[\s\S]+Complete-Migration[\s\S]+Undo-Migration/);
+	assert.match(decisions, /function Open-BackupDir[\s\S]+LC\$\(Get-FailureCode \$_\) backup folder \$Dir"; throw/);
+	assert.match(adaptersOf(), /result == 123 \|\| result == 87 \|\| result == 161\) result = RenameTo\(handle, @"\\\?\?\\" \+ newPath\)/);
+	const message = code => iss.match(new RegExp('\\n    ' + code + ': Result := ([^\\n]+)'))[1];
+	assert.ok(/deshabilit/.test(message(30)) && !/inicie/i.test(message(30)) && message(30).includes('intent.txt'));
+	for (const code of [20, 27]) assert.ok(message(code).includes('%ProgramData%\\BalanzaService-backup') && /administrador/.test(message(code)), String(code));
+	const mock = fs.readFileSync(path.join(__dirname, 'installer-upgrade.test.ps1'), 'utf8');
+	for (const text of ['move-back,move-back,disable', "$moveBackResult = 183", "$startMode -ne 'Disabled'", 'bverify,write-intent,verify,files,verify,publish,stop,stopped', "'bverify,disable'", 'LC20 backup folder C:']) assert.ok(mock.includes(text), text);
+	for (const text of ['sc config BalanzaService start= disabled', 'DISABLE FAILED', 'intent.txt', 'start= auto', '161', 'la carpeta nombrada en el registro']) assert.ok(readDoc().includes(text), text);
+	assert.doesNotMatch(readDoc(), /tras endurecer y verificar/);
 });
 
 test('migration pins the root, checks config.json on one handle, writes the intent before the rename, then recreates strictly', () => {
@@ -75,9 +99,9 @@ test('migration pins the root, checks config.json on one handle, writes the inte
 
 test('rollback and recovery: the previous tree comes back by FileId, whatever holds the name moves aside, nothing is deleted', () => {
 	const undo = decisionsOf().match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
-	assert.match(undo, /Phase -eq 'committed'[\s\S]+\$current\.Key -eq \$intent\.Key[\s\S]+\$previous\.Key -eq \$intent\.Key[\s\S]+Move-WithRetry \$Root "\$Root\.new-[\s\S]+Move-WithRetry \$old \$Root \$intent\.Key[\s\S]+marker\.txt[\s\S]+intent\.txt[\s\S]+Stop-Lifecycle 30/);
+	assert.match(undo, /Phase -eq 'committed'[\s\S]+\$current\.Key -eq \$intent\.Key[\s\S]+\$previous\.Key -eq \$intent\.Key[\s\S]+Move-WithRetry \$Root "\$Root\.new-[\s\S]+Move-WithRetry \$old \$Root \$intent\.Key[\s\S]+marker\.txt[\s\S]+intent\.txt[\s\S]+Stop-Disabled/);
 	assert.doesNotMatch(undo, /Remove-Item|Remove-TreeNoLinks|Copy-/);
-	assert.match(decisionsOf(), /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Undo-Migration[\s\S]+Test-FastPath[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Lifecycle 30/);
+	assert.match(decisionsOf(), /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Undo-Migration[\s\S]+Test-FastPath[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
 	// Recursive file operations exist only as the walkers, which refuse a reparse point and never descend into it.
 	for (const walker of ['Copy-TreeNoLinks', 'Remove-TreeNoLinks']) {
 		const body = adaptersOf().match(new RegExp('function ' + walker + '[\\s\\S]+?\\n\\}\\n'))[0];
@@ -255,7 +279,7 @@ test('binary backup precedes the stop; failed start rolls back, restarts and con
 	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback'\)/);
 	assert.match(lifecycle, /Backup-InstallFiles \$Root \$BackupDir\s+Assert-SafeTree \(Join-Path \$BackupDir 'files\.new'\) ''\s+Publish-InstallBackup \$BackupDir\s+\} catch \{ Stop-Lifecycle 27[\s\S]+Stop-ForPhase \$Phase/);
 	for (const item of ['node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\\src', 'app\\node_modules', 'READY']) assert.ok(lifecycle.includes(item), item);
-	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Lifecycle 30/);
+	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
 	assert.match(lifecycle, /\$Phase -eq 'Upgrade'[\s\S]+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
 	assert.match(lifecycle, /\$Phase -eq 'Rollback'\) \{ Restore-Previous/);
 	assert.match(iss, /procedure DeinitializeSetup\(\);[\s\S]+Prepared and not Completed[\s\S]+RunLifecycle\('Rollback'\)/);

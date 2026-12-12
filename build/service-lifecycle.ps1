@@ -91,6 +91,16 @@ function Stop-ServiceForRollback {
     try { if ($service.Status -ne 'Stopped') { try { $service.Stop() } catch { } } } finally { $service.Dispose() }
     Wait-Service 'Stopped'
 }
+# The SCM is changed with sc.exe, never with the nssm.exe found under the install folder (it may not be ours).
+function Disable-ServiceStart {
+    & "$env:SystemRoot\System32\sc.exe" config BalanzaService start= disabled | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'sc config failed' }
+}
+function Enable-ServiceStart {
+    & "$env:SystemRoot\System32\sc.exe" config BalanzaService start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'sc config failed' }
+}
+function Read-ServiceStartMode { [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='BalanzaService'").StartMode }
 # End service adapters
 
 # Begin security adapters
@@ -168,7 +178,7 @@ namespace Balanza {
         // A DOS path first; an NT path (\??\) when the system rejects that form as a name.
         public static int Rename(SafeFileHandle handle, string newPath) {
             int result = RenameTo(handle, newPath);
-            if (result == 123 || result == 87) result = RenameTo(handle, @"\??\" + newPath);
+            if (result == 123 || result == 87 || result == 161) result = RenameTo(handle, @"\??\" + newPath);
             return result;
         }
         static int RenameTo(SafeFileHandle handle, string newPath) {
@@ -559,8 +569,8 @@ function Open-BackupDir($Dir) {
     if ((Read-RootState $Dir) -eq 'Missing') {
         try { New-ProtectedDirectory $Dir $BackupSddl } catch { Stop-Lifecycle 27 "create $Dir" }
     }
-    Assert-NoLinks $Dir
-    Assert-SafeTree $Dir ''
+    try { Assert-NoLinks $Dir; Assert-SafeTree $Dir '' }
+    catch { Write-LifecycleLog "LC$(Get-FailureCode $_) backup folder $Dir"; throw }
 }
 function Write-RootMarker($Root, $BackupDir) {
     $id = Read-NodeIdentity $Root
@@ -619,14 +629,47 @@ function Undo-Migration($Root, $BackupDir) {
         $current = Read-NodeIdentity $Root
         if (!($current -and $current.Key -eq $intent.Key)) {
             $previous = Read-NodeIdentity $old
-            if (!($previous -and $previous.Key -eq $intent.Key)) { throw 'previous tree not found' }
+            if (!($previous -and $previous.Key -eq $intent.Key)) {
+                # The old tree is gone: a root this helper created and marked is kept; anything else fails closed.
+                if (!($current -and (Test-MarkerMatch $Root $BackupDir))) { throw "previous tree not found, see $BackupDir\intent.txt" }
+                Write-LifecycleLog 'previous tree missing, keeping the marked root, see intent.txt'
+                Complete-Migration $Root $BackupDir
+                return $true
+            }
             if ($current) { Move-WithRetry $Root "$Root.new-$($intent.Guid)" '' }
             Move-WithRetry $old $Root $intent.Key
         }
+        Restore-ServiceStart $Root $intent.Key
         Remove-StateFile $BackupDir 'marker.txt'
         Remove-StateFile $BackupDir 'intent.txt'
-    } catch { Stop-Lifecycle 30 "restore $old" }
+    } catch { Stop-Disabled "restore $old" }
     return $true
+}
+# A pending intent whose root is the marked root this helper created and that is serving (the upgrade went healthy and
+# only the commit was lost) is committed, never renamed under a running service; anything else is undone.
+function Resolve-PendingMigration($Root, $BackupDir) {
+    $intent = Read-Intent $BackupDir $Root
+    if (!$intent -or $intent.Phase -eq 'committed') { return }
+    if ((Read-ServiceStatus) -eq 'Running' -and (Test-MarkerMatch $Root $BackupDir)) {
+        Write-LifecycleLog 'pending intent on the running marked root, committing'
+        Complete-Migration $Root $BackupDir
+        return
+    }
+    Undo-Migration $Root $BackupDir | Out-Null
+}
+# The root cannot be verified or the previous tree cannot be put back: the service must not start from it.
+# Never nssm from the folder, never start; an administrator inspects the folder named in the log and re-runs the installer.
+function Stop-Disabled([string]$Detail) {
+    try { Disable-ServiceStart; $note = 'service disabled' } catch { $note = 'DISABLE FAILED' }
+    Stop-Lifecycle 30 "$Detail; $note"
+}
+# Start is re-enabled only when the root is the verified tree again (identity of the previous tree or of the marked root).
+function Restore-ServiceStart($Root, $Identity) {
+    if ((Read-ServiceStartMode) -ne 'Disabled') { return }
+    $found = Read-NodeIdentity $Root
+    if (!$found -or $found.Key -ne $Identity) { throw 'root is not the verified tree' }
+    Enable-ServiceStart
+    Write-LifecycleLog 'service start re-enabled'
 }
 # Put the previous version back and start it. Used after a failed start and by the Rollback phase. A migrated
 # root is undone by rename; a marked root gets its binaries copied back, and only when it still passes the marker check.
@@ -639,7 +682,7 @@ function Restore-Previous($Root, $ServiceSid, $BackupDir) {
         }
         Invoke-Nssm start BalanzaService
         Confirm-Running
-    } catch { Stop-Lifecycle 30 'rollback failed' }
+    } catch { if ((Get-FailureCode $_) -ne 30) { Stop-Disabled 'rollback failed' }; throw }
 }
 # Prepare stopped (or failed to stop) the service but the previous tree is in place: the service is brought back to
 # Running, with the given code when it is and 34 when that cannot be confirmed.
@@ -767,8 +810,9 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         if ($Phase -eq 'Prepare') {
             Open-BackupDir $BackupDir
             # An interrupted migration is undone first; the station then migrates again from its old tree.
-            Undo-Migration $Root $BackupDir | Out-Null
+            Resolve-PendingMigration $Root $BackupDir
             if (!(Test-FastPath $Root $sid $BackupDir)) { return Invoke-Migration $Root $sid $BackupDir }
+            Restore-ServiceStart $Root (Read-NodeIdentity $Root).Key
             # Marked and safe: upgrade in place, no ACL change and no rename. Binaries are copied into files.new,
             # verified and swapped in, all before anything is stopped.
             try {

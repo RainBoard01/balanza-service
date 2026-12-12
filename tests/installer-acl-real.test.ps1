@@ -89,13 +89,16 @@ try {
     Write-Output 'PASS hard link refused, outside file untouched, drive root refused'
 
     # Fake service and SCM: the helper's decisions and handle adapters run for real on folders under $work.
-    $svc = @{ Code = 0; Status = 'Running' }
+    $svc = @{ Code = 0; Status = 'Running'; Mode = 'Auto'; Starts = 0 }
     function Read-ServiceCode { $svc.Code }
     function Read-Registration($Key, $Name) { @{ ImagePath = "`"$script:station\nssm.exe`""; Application = "$script:station\node.exe"; AppDirectory = "$script:station\app"; ObjectName = '.\svc' }[$Name] }
     function Resolve-ServiceSid($Account) { $me }
     function Stop-RegisteredService { $svc.Status = 'Stopped' }
     function Stop-ServiceForRollback { $svc.Status = 'Stopped' }
-    function Invoke-Nssm { if ($args[0] -eq 'start') { $svc.Status = 'Running' } }
+    function Invoke-Nssm { if ($args[0] -eq 'start') { $svc.Status = 'Running'; $svc.Starts++ } }
+    function Disable-ServiceStart { $svc.Mode = 'Disabled' }
+    function Enable-ServiceStart { $svc.Mode = 'Auto' }
+    function Read-ServiceStartMode { $svc.Mode }
     function Confirm-Running { Assert-True ($svc.Status -eq 'Running') 'service not running' }
     function Read-ServiceStatus { $svc.Status }
     function Wait-HealthInterval { }
@@ -105,7 +108,7 @@ try {
     function Run($Phase, $Path, $Backup = "$work\bk") {
         try { Invoke-Lifecycle $Phase $Path $Backup } catch { Get-FailureCode $_ }
     }
-    function Use-Station($Path, $Code = 0) { $script:station = $Path; $svc.Code = $Code; $svc.Status = 'Running' }
+    function Use-Station($Path, $Code = 0) { $script:station = $Path; $svc.Code = $Code; $svc.Status = 'Running'; $svc.Mode = 'Auto'; $svc.Starts = 0 }
     # The real station: Authenticated Users inherit Modify on the root.
     function New-Station($Path, $Config = '{"server":{"port":1337}}') {
         New-Item -ItemType Directory -Path "$Path\app\src", "$Path\app\node_modules", "$Path\logs" | Out-Null
@@ -237,6 +240,20 @@ try {
         Assert-True ((Get-Key $s) -eq $key -and $moved.Count -eq 1 -and (Get-Content -LiteralPath "$($moved[0].FullName)\squat.txt") -eq 'squatter' -and $svc.Status -eq 'Running') 'old tree not restored or squatter touched'
         Assert-True (!(Test-Path -LiteralPath "$bk3\intent.txt") -and !(Test-Path -LiteralPath "$bk3\marker.txt")) 'records left after recovery'
         Write-Output 'PASS squatted root name: code 36, squatter intact, old tree restored'
+
+        # B1 the squatter keeps a handle on the recreated name: the undo cannot move it, so the service is disabled and never started;
+        # once the handle is gone the next Prepare restores the old tree, re-enables the service and migrates again.
+        $s = New-Station "$work\t03b"; $key = Get-Key $s; $bk3 = "$work\bk03b"
+        function New-ProtectedRoot($Root) {
+            New-Item -ItemType Directory -Path $Root | Out-Null
+            $script:holder = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/k cd /d `"$Root`"" -WindowStyle Hidden -PassThru
+            Start-Sleep -Milliseconds 800; & $real $Root
+        }
+        try { $held = Run 'Prepare' $s $bk3 } finally { ${function:New-ProtectedRoot} = $real }
+        Assert-True ($held -eq 30 -and $svc.Mode -eq 'Disabled' -and $svc.Starts -eq 0 -and (Test-Path -LiteralPath "$bk3\intent.txt")) "held squatter: $held $($svc.Mode) $($svc.Starts)"
+        Stop-Process -Id $holder.Id -Force; $holder.WaitForExit()
+        Assert-True ((Run 'Prepare' $s $bk3) -eq 11 -and $svc.Mode -eq 'Auto' -and @(Get-Names $s '.new-*').Count -eq 1) 'recovery after the handle is gone'
+        Write-Output 'PASS squatter handle: service disabled and never started, recovered and re-enabled afterwards'
 
         # T-09 a crash after the rename, and after the create, is recovered from the intent record by Rollback and by the next Prepare.
         $bk9 = "$work\bk09"; Open-BackupDir $bk9

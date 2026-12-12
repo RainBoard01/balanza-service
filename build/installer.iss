@@ -212,16 +212,16 @@ var
   Lines: TArrayOfString;
 begin
   case Code of
-    20: Result := 'Los permisos de la carpeta de instalacion permiten modificar archivos a cuentas no confiables.';
+    20: Result := 'Los permisos de la carpeta de instalacion permiten modificar archivos a cuentas no confiables. Si la ruta indicada es la carpeta de respaldo %ProgramData%\BalanzaService-backup, un administrador debe renombrarla o eliminarla y repetir la instalacion.';
     21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico) o un enlace fisico (hard link), o la ruta no se resuelve a si misma. Para listar los enlaces fisicos de un archivo use: fsutil hardlink list <archivo>.';
     22: Result := 'La carpeta elegida no coincide con la instalacion registrada de BalanzaService, o el registro no se pudo leer. Use la carpeta original.';
     23: Result := 'No se pudo determinar el estado de BalanzaService.';
     24: Result := 'BalanzaService no cambio de estado en 30 segundos.';
     25: Result := 'No se pudo crear la carpeta de instalacion protegida (ya existia o no hubo permiso). No se modifico el servicio.';
-    27: Result := 'No se pudo preparar la carpeta protegida %ProgramData%\BalanzaService-backup ni la copia de binarios. No se modifico nada.';
+    27: Result := 'No se pudo preparar la carpeta protegida %ProgramData%\BalanzaService-backup ni la copia de binarios. No se modifico nada. Si %ProgramData%\BalanzaService-backup ya existia y no es segura, un administrador debe renombrarla o eliminarla y repetir la instalacion.';
     28: Result := 'La carpeta ya existe, no esta vacia y no hay servicio registrado. Elija una carpeta vacia o inexistente.';
     29: Result := 'La actualizacion no pudo iniciar el servicio o este no se mantuvo estable (reinicios del proceso o puerto sin respuesta durante 20 segundos). Se restauro la version anterior y el servicio esta en ejecucion.';
-    30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Sus archivos estan en la carpeta de instalacion con sufijo .old-<id> o en %ProgramData%\BalanzaService-backup\files; inicie BalanzaService (docs/installer-upgrade.md).';
+    30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Por seguridad BalanzaService se deshabilito y no se inicio (si el registro indica DISABLE FAILED, deshabilitelo en services.msc). Un administrador debe revisar la carpeta de instalacion y las carpetas con sufijo .old-<id> o .new-<id>, renombrar la que no sea la instalacion original y volver a ejecutar el instalador; el estado esta en %ProgramData%\BalanzaService-backup\intent.txt (docs/installer-upgrade.md).';
     31: Result := 'El ayudante instalado fue modificado o falta; no se ejecuta con privilegios. Reinstale BalanzaService.';
     32: Result := 'La carpeta de instalacion no puede ser una unidad, un recurso de red ni una carpeta del sistema. Elija una subcarpeta propia, por ejemplo C:\BalanzaService.';
     33: Result := 'No se pudo detener BalanzaService para actualizar. Se volvio a iniciar y esta en ejecucion; no se movio ni modifico nada. Reintente la instalacion.';

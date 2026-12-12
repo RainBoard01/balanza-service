@@ -66,6 +66,7 @@ function Move-Pinned($Handle, $To) {
 }
 function Move-Directory($From, $To, $ExpectedKey) {
     Record $(if ($To -like '*.new-*') { 'move-new' } else { 'move-back' })
+    if ($script:moveBackResult -and $To -notlike '*.new-*') { return $script:moveBackResult }
     if ($script:moveResult) { return $script:moveResult }
     if ($ExpectedKey -and $script:nodes[$From].Key -ne $ExpectedKey) { return -1 }
     $script:nodes[$To] = Node $script:nodes[$From].Key $To $script:nodes[$From].Reparse; $script:nodes.Remove($From); 0
@@ -88,6 +89,9 @@ function Backup-InstallFiles($Root, $Dir) { Record 'files' }
 function Publish-InstallBackup($Dir) { Record 'publish' }
 function Restore-InstallFiles($Root, $Dir) { Record 'restore-files' }
 function Stop-ServiceForRollback { Record 'rollback-stop' }
+function Disable-ServiceStart { Record 'disable'; $script:startMode = 'Disabled' }
+function Enable-ServiceStart { Record 'enable'; $script:startMode = 'Auto' }
+function Read-ServiceStartMode { $script:startMode }
 function Invoke-Nssm {
     Record $args[0]
     if ($args[0] -eq 'remove' -and !$script:pending) { $script:code = $script:afterRemove }
@@ -141,7 +145,7 @@ function Reset-State {
     $script:pending = $false; $script:afterRemove = 1060; $script:afterStop = 'Running'; $script:waits = 0
     $script:HealthSamples = 1; $script:MoveAttempts = 2; $script:RemovalAttempts = 3; $script:healthIndex = 0; $script:health = @(Sample)
     $script:rootState = 'Empty'; $script:backupState = 'Empty'; $script:backupTree = $safeTree; $script:logLines = @()
-    $script:state = @{}; $script:nodes = @{ 'C:\Scale' = (Node '1|100') }; $script:pinFails = $false; $script:renameResult = 0; $script:moveResult = 0
+    $script:state = @{}; $script:nodes = @{ 'C:\Scale' = (Node '1|100') }; $script:pinFails = $false; $script:renameResult = 0; $script:moveResult = 0; $script:moveBackResult = 0; $script:startMode = 'Auto'
     $script:squat = $false; $script:configFail = $false; $script:configText = '{"server":{"port":1337}}'; $script:treeSid = $null
     $script:paths = @{ ImagePath = '"C:\Scale\nssm.exe"'; Application = 'C:\Scale\node.exe'; AppDirectory = 'C:\Scale\app'; ObjectName = 'LocalSystem' }
     $script:tree = $unsafeTree
@@ -264,8 +268,6 @@ Reset-State; $renameResult = 32; $afterStop = 'Stopped'; $fail = 'start'; Check 
 Reset-State; $squat = $true; $afterStop = 'Stopped'; Check Prepare 36 "$moved,create,move-new,move-back,$undone,$back"
 $squatter = @($nodes.Keys | Where-Object { $_ -like 'C:\Scale.new-*' })
 if ($nodes['C:\Scale'].Key -ne '1|100' -or $squatter.Count -ne 1 -or $nodes[$squatter[0]].Key -ne '9|9' -or $state.Count) { throw 'squat recovery' }
-Reset-State; $squat = $true; $moveResult = 5; Check Prepare 30 "$moved,create,move-new,move-new"
-if (!$state.ContainsKey('intent.txt')) { throw 'intent dropped after a failed recovery' }
 Reset-State; $fail = 'create'; $afterStop = 'Stopped'; Check Prepare 38 "$moved,create,move-back,$undone,$back"
 Reset-State; $fail = 'write-config'; $afterStop = 'Stopped'; Check Prepare 38 "$moved,create,tree,write-config,move-new,move-back,$undone,$back"
 Reset-State; $stillUnsafe = $true; $afterStop = 'Stopped'; Check Prepare 38 "$moved,create,tree,write-config,verify,move-new,move-back,$undone,$back"
@@ -277,10 +279,35 @@ Reset-State; Set-Interrupted $false; Check Rollback 0 "rollback-stop,move-back,$
 Reset-State; Set-Interrupted $true; Check Rollback 0 "rollback-stop,move-new,move-back,$undone,start,running"
 if ($nodes['C:\Scale'].Key -ne '1|100' -or $state.Count -or @($nodes.Keys | Where-Object { $_ -like 'C:\Scale.new-*' }).Count -ne 1) { throw 'crash recovery' }
 Reset-State; Set-Interrupted $false; Check Prepare 11 "bverify,move-back,$undone,pin,config,write-intent,stop,stopped,rename,create,tree,write-config,verify,write-marker"
-Reset-State; Set-Interrupted $true; Check Prepare 11 "bverify,move-new,move-back,$undone,pin,config,write-intent,stop,stopped,rename,create,tree,write-config,verify,write-marker"
-Reset-State; Set-Interrupted $false; $moveResult = 5; Check Rollback 30 'rollback-stop,move-back,move-back'
-Reset-State; Set-Interrupted $false; $nodes["C:\Scale.old-$g"] = Node '7|7'; Check Rollback 30 'rollback-stop'
+Reset-State; Set-Interrupted $true; $afterStop = 'Stopped'; Check Prepare 11 "bverify,move-new,move-back,$undone,pin,config,write-intent,stop,stopped,rename,create,tree,write-config,verify,write-marker"
+Reset-State; Set-Interrupted $false; $moveResult = 5; Check Rollback 30 'rollback-stop,move-back,move-back,disable'
+Reset-State; Set-Interrupted $false; $nodes["C:\Scale.old-$g"] = Node '7|7'; Check Rollback 30 'rollback-stop,disable'
 Reset-State; $state['intent.txt'] = @($g, 'C:\Scale', '1|100', 'pending'); Check Rollback 0 "rollback-stop,$undone,start,running"   # nothing had moved
+
+# ---- B1: a root that cannot be verified or undone never starts: the service is disabled (sc.exe, never nssm from the folder), never started ----
+Reset-State; $squat = $true; $moveResult = 5; Check Prepare 30 "$moved,create,move-new,move-new,disable"
+if (!$state.ContainsKey('intent.txt')) { throw 'intent dropped after a failed recovery' }
+if ($startMode -ne 'Disabled' -or $logLines[-1] -notmatch '^LC30 restore C:\\Scale\.old-.*; service disabled$') { throw "squat handle: $startMode $($logLines[-1])" }
+$squat = $false; $moveResult = 0; $afterStop = 'Running'      # the administrator freed the folder: the next Prepare recovers, re-enables and migrates again
+Check Prepare 11 "bverify,move-new,move-back,enable,$undone,pin,config,write-intent,stop,stopped,rename,create,tree,write-config,verify,write-marker"
+if ($startMode -ne 'Auto') { throw 'start not re-enabled' }
+Reset-State; $squat = $true; $moveBackResult = 183; Check Prepare 30 "$moved,create,move-new,move-back,move-back,disable"
+if ($startMode -ne 'Disabled' -or $events -contains 'start') { throw 'name recreated: service not disabled' }
+Reset-State; $squat = $true; $moveResult = 5; $fail = 'disable'; Check Prepare 30 "$moved,create,move-new,move-new,disable"
+if ($logLines[-1] -notmatch '; DISABLE FAILED$') { throw "disable failure: $($logLines[-1])" }
+Reset-State; Set-Marked; $startMode = 'Disabled'; Check Prepare 0 "bverify,verify,enable,files,verify,publish,stop,stopped"   # marked and safe again
+
+# ---- A1: a pending intent on the marked, running root is committed, never renamed; with .old missing it fails closed unless marked ----
+Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Prepare 0 "bverify,write-intent,verify,files,verify,publish,stop,stopped"
+if ($state['intent.txt'][3] -ne 'committed') { throw 'intent not committed' }
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); $tree = $safeTree; $afterStop = 'Stopped'; $status = 'Stopped'
+Check Prepare 0 'bverify,write-intent,verify,files,verify,publish,stopped'
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); $state.Remove('marker.txt'); $afterStop = 'Stopped'; Check Prepare 30 'bverify,disable'
+Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); Check Rollback 0 'rollback-stop,write-intent,start,running'
+
+# ---- A4: a backup folder that is not safe is named in the log; the code stays 20 ----
+Reset-State; $backupTree = $unsafeTree; Check Prepare 20 'bverify'
+if ($logLines[-1] -ne 'LC20 backup folder C:\Backup') { throw "backup folder log: $($logLines[-1])" }
 
 # ---- Install root guard: drive roots, 'C:', shares and system folders stop everything first ----
 if ((Get-InstallRoot 'c:\scale\.\') -ne 'c:\scale' -or (Get-InstallRoot 'C:\Program Files\BalanzaService') -ne 'C:\Program Files\BalanzaService') { throw 'Get-InstallRoot' }
@@ -324,12 +351,12 @@ Reset-State; $code = 1060; $hardLinks = @('C:\Scale\x'); Check Prepare 21 ''
 $restored = 'rollback-stop,verify,restore-files,start,running'
 Reset-State; Set-Marked; $failOnce = @('start'); Check Upgrade 29 "verify,start,$restored"
 Reset-State; Set-Marked; $failOnce = @('running'); Check Upgrade 29 "verify,start,running,$restored"
-Reset-State; Set-Marked; $fail = 'start'; Check Upgrade 30 'verify,start,rollback-stop,verify,restore-files,start'
-Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'restore-files'; Check Upgrade 30 'verify,start,rollback-stop,verify,restore-files'
-Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'rollback-stop'; Check Upgrade 30 'verify,start,rollback-stop'
-Reset-State; $tree = $safeTree; $failOnce = @('start'); Check Upgrade 30 'verify,start,rollback-stop'   # unmarked root: never copy into it
+Reset-State; Set-Marked; $fail = 'start'; Check Upgrade 30 'verify,start,rollback-stop,verify,restore-files,start,disable'
+Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'restore-files'; Check Upgrade 30 'verify,start,rollback-stop,verify,restore-files,disable'
+Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'rollback-stop'; Check Upgrade 30 'verify,start,rollback-stop,disable'
+Reset-State; $tree = $safeTree; $failOnce = @('start'); Check Upgrade 30 'verify,start,rollback-stop,disable'   # unmarked root: never copy into it
 Reset-State; $tree = $safeTree; $fail = 'start'; Check Restart failure 'verify,stop,stopped,start'
-Reset-State; Set-Marked; $fail = 'running'; Check Upgrade 30 'verify,start,running,rollback-stop,verify,restore-files,start,running'
+Reset-State; Set-Marked; $fail = 'running'; Check Upgrade 30 'verify,start,running,rollback-stop,verify,restore-files,start,running,disable'
 Reset-State; $tree = $safeTree; $fail = 'remove'; Check Uninstall failure 'verify,stop,stopped,remove'
 # After nssm remove: 1060 or 1072 is removed; exit 0 with Stopped is a removal still pending, retried within a budget.
 Reset-State; $tree = $safeTree; $pending = $true; Check Uninstall 23 'verify,stop,stopped,remove'
@@ -367,7 +394,7 @@ if ($logLines -notcontains 'HEALTH port not listening') { throw "health log: $lo
 Reset-State; Set-Marked; $fail = 'health'; Check Upgrade 29 "verify,start,running,health,$rolledBack"
 if ($logLines -notcontains 'HEALTH probe failed Simulated failure') { throw "health log: $logLines" }
 Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample), (Sample 'Running' '11:2')); $fail = 'restore-files'
-Check Upgrade 30 'verify,start,running,health,health,rollback-stop,verify,restore-files'
+Check Upgrade 30 'verify,start,running,health,health,rollback-stop,verify,restore-files,disable'
 foreach ($phase in 'Upgrade', 'Restart', 'Uninstall') { Reset-State; Check $phase 20 'verify' }
 Reset-State; $links = @('C:\Scale\logs'); Check Restart 21 ''
 Reset-State; $code = 1060; Check Uninstall 0 ''
@@ -376,10 +403,10 @@ Reset-State; $code = 1060; Check Restart 23 ''
 
 # ---- Rollback phase (setup failed or was cancelled after Prepare stopped the service) ----
 Reset-State; Set-Marked; Check Rollback 0 $restored
-Reset-State; Check Rollback 30 'rollback-stop'                                  # no marker, no intent: nothing is copied into an unproven tree
-Reset-State; Set-Marked; $links = @('C:\Scale\x'); Check Rollback 30 'rollback-stop'
-Reset-State; Set-Marked; $fail = 'restore-files'; Check Rollback 30 'rollback-stop,verify,restore-files'
-Reset-State; Set-Marked; $fail = 'running'; Check Rollback 30 $restored
+Reset-State; Check Rollback 30 'rollback-stop,disable'                                  # no marker, no intent: nothing is copied into an unproven tree
+Reset-State; Set-Marked; $links = @('C:\Scale\x'); Check Rollback 30 'rollback-stop,disable'
+Reset-State; Set-Marked; $fail = 'restore-files'; Check Rollback 30 'rollback-stop,verify,restore-files,disable'
+Reset-State; Set-Marked; $fail = 'running'; Check Rollback 30 "$restored,disable"
 Reset-State; $code = 1060; Check Rollback 23 ''
 Reset-State; Check Rollback 22 '' 'C:\Other'
 Write-Output 'Mock lifecycle checks passed'
