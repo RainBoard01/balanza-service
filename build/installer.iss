@@ -9,11 +9,13 @@
 ;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 
 #define MyAppName "Balanza Service"
-#define MyAppVersion "1.0.0"
+#include "staging\version.iss"
 #define MyAppPublisher "Dipromar"
 #define MyAppURL "https://dipromar.cl"
 #define MyAppExeName "node.exe"
 #define ServiceName "BalanzaService"
+; SHA-256 del ayudante tal como se empaqueta; el desinstalador lo exige antes de ejecutarlo con privilegios
+#define LifecycleSha256 GetSHA256OfFile(SourcePath + "service-lifecycle.ps1")
 
 [Setup]
 ; Identificador único de la aplicación
@@ -49,7 +51,6 @@ WizardStyle=modern
 WizardSizePercent=100
 
 ; Desinstalación
-UninstallDisplayIcon={app}\app\favicon.ico
 UninstallDisplayName={#MyAppName}
 
 ; Información adicional
@@ -72,24 +73,28 @@ spanish.UninstallingService=Desinstalando servicio...
 spanish.ConfigurePort=Configurar puerto serial
 
 [Files]
+Source: "service-lifecycle.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; Copia solo para ExtractTemporaryFile durante la instalación (no se instala)
+Source: "service-lifecycle.ps1"; Flags: dontcopy
 ; Node.js y NSSM
 Source: "staging\node.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "staging\nssm.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Aplicación
-Source: "staging\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "staging\app\*"; DestDir: "{app}\app"; Excludes: "\config.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "staging\app\config.json"; DestDir: "{app}\app"; Flags: onlyifdoesntexist; Check: IsFreshInstall
 
 ; Scripts auxiliares
 Source: "staging\ver-logs.cmd"; DestDir: "{app}"; Flags: ignoreversion
-Source: "staging\reiniciar-servicio.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "reiniciar-servicio.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "staging\test-manual.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Config wizard (si existe)
 Source: "staging\config-wizard.html"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Dirs]
-; Carpeta de logs con permisos de escritura
-Name: "{app}\logs"; Permissions: everyone-full
+; Heredar permisos en instalaciones nuevas; conservar las ACL de la estación.
+Name: "{app}\logs"
 
 [Icons]
 ; Menú de inicio
@@ -99,28 +104,14 @@ Name: "{group}\Reiniciar Servicio"; Filename: "{app}\reiniciar-servicio.cmd"
 Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-; Instalar servicio con NSSM (separando aplicación y argumentos para manejar rutas con espacios)
-Filename: "{app}\nssm.exe"; Parameters: "install {#ServiceName} ""{app}\node.exe"""; Flags: runhidden waituntilterminated; StatusMsg: "{cm:InstallingService}"
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppParameters ""{app}\app\src\index.js"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppDirectory ""{app}\app"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} DisplayName ""Balanza Service - Dipromar"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} Description ""Servicio de lectura de balanza por puerto serial para WebApp Dipromar"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} Start SERVICE_AUTO_START"; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppStdout ""{app}\logs\service.log"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppStderr ""{app}\logs\error.log"""; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppRotateFiles 1"; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "set {#ServiceName} AppRotateBytes 1048576"; Flags: runhidden waituntilterminated
-
-; Iniciar servicio
-Filename: "{app}\nssm.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden waituntilterminated; StatusMsg: "{cm:StartingService}"
-
 ; Abrir config wizard después de instalar (opcional)
-Filename: "{app}\config-wizard.html"; Description: "{cm:ConfigurePort}"; Flags: postinstall nowait skipifsilent skipifdoesntexist shellexec unchecked
+Filename: "{app}\config-wizard.html"; Description: "{cm:ConfigurePort}"; Flags: postinstall nowait skipifsilent skipifdoesntexist shellexec unchecked; Check: IsFreshInstall
 
-[UninstallRun]
-; Detener y eliminar servicio al desinstalar
-Filename: "{app}\nssm.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated
-Filename: "{app}\nssm.exe"; Parameters: "remove {#ServiceName} confirm"; Flags: runhidden waituntilterminated
+; Tras el Prepare (servicio detenido, copia de binarios hecha) y antes de copiar archivos (Inno procesa
+; InstallDelete al iniciar la instalacion, despues de PrepareToInstall): sin restos de modulos antiguos.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\app\src"; Check: IsPrepared
+Type: filesandordirs; Name: "{app}\app\node_modules"; Check: IsPrepared
 
 [UninstallDelete]
 ; Eliminar logs al desinstalar
@@ -128,60 +119,133 @@ Type: filesandordirs; Name: "{app}\logs"
 
 [Code]
 var
-  ResultCode: Integer;
+  FreshInstall: Boolean;
+  Prepared: Boolean;   // servicio detenido por Prepare
+  Completed: Boolean;  // instalacion terminada con el servicio iniciado
 
-// Verificar si el servicio ya existe
-function ServiceExists(): Boolean;
+function IsFreshInstall(): Boolean;
+begin
+  Result := FreshInstall;
+end;
+
+function IsPrepared(): Boolean;
+begin
+  Result := Prepared;
+end;
+
+function LifecycleLog(): String;
+begin
+  Result := ExpandConstant('{tmp}\service-lifecycle.log');
+end;
+
+function RunLifecycle(Phase: String): Integer;
 var
-  Output: AnsiString;
+  Script: String;
+  Code: Integer;
 begin
-  Result := Exec('sc.exe', 'query {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := Result and (ResultCode = 0);
-end;
-
-// Detener servicio existente antes de instalar
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  Result := '';
-  if ServiceExists() then
+  Result := -1;
+  if IsUninstaller then
   begin
-    // Detener servicio existente
-    Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(2000);
-    // Eliminar servicio existente
-    Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(1000);
-  end;
+    Script := ExpandConstant('{app}\service-lifecycle.ps1');
+    try
+      if not SameText(GetSHA256OfFile(Script), '{#LifecycleSha256}') then
+      begin
+        Result := 31;
+        Exit;
+      end;
+    except
+      Result := 31;
+      Exit;
+    end;
+  end
+  else
+    Script := ExpandConstant('{tmp}\service-lifecycle.ps1');
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
+      '" -Phase ' + Phase + ' -Root "' + ExpandConstant('{app}') + '" -LogPath "' + LifecycleLog() + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Result := Code;
+  // Una actualizacion ya revertida (o que no pudo revertirse) no se repite en DeinitializeSetup.
+  if (Phase = 'Upgrade') and ((Result = 29) or (Result = 30)) then
+    Prepared := False;
 end;
 
-// Mostrar mensaje al finalizar instalación
+// Mensaje por clase de fallo; la ultima linea del registro (solo ruta y SID) indica el detalle.
+function LifecycleMessage(Code: Integer): String;
+var
+  Lines: TArrayOfString;
+begin
+  case Code of
+    20: Result := 'Los permisos de la carpeta de instalacion permiten modificar archivos a cuentas no confiables.';
+    21: Result := 'La carpeta de instalacion o su contenido incluye un enlace (junction o enlace simbolico).';
+    22: Result := 'La carpeta elegida no coincide con la instalacion registrada de BalanzaService, o el registro no se pudo leer. Use la carpeta original.';
+    23: Result := 'No se pudo determinar el estado de BalanzaService.';
+    24: Result := 'BalanzaService no cambio de estado en 30 segundos.';
+    25: Result := 'No se pudieron aplicar o verificar los permisos seguros. Se restauraron los permisos originales y el servicio no se modifico.';
+    26: Result := 'Fallo la aplicacion de permisos y tambien su restauracion. Restaure con icacls desde la copia en %ProgramData%\BalanzaService-backup (docs/installer-upgrade.md).';
+    27: Result := 'No se pudo guardar la copia de permisos en %ProgramData%\BalanzaService-backup. No se modifico nada.';
+    28: Result := 'La carpeta ya existe, no esta vacia y no hay servicio registrado. Elija una carpeta vacia o inexistente.';
+    29: Result := 'La actualizacion no pudo iniciar el servicio. Se restauro la version anterior y el servicio esta en ejecucion.';
+    30: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior. Restaure desde %ProgramData%\BalanzaService-backup\files e inicie BalanzaService (docs/installer-upgrade.md).';
+    31: Result := 'El ayudante instalado fue modificado o falta; no se ejecuta con privilegios. Reinstale BalanzaService.';
+    32: Result := 'La carpeta de instalacion no puede ser una unidad, un recurso de red ni una carpeta del sistema. Elija una subcarpeta propia, por ejemplo C:\BalanzaService.';
+  else
+    Result := 'No se pudo completar la operacion sobre BalanzaService.';
+  end;
+  if LoadStringsFromFile(LifecycleLog(), Lines) and (GetArrayLength(Lines) > 0) then
+    Result := Result + #13#10 + Lines[GetArrayLength(Lines) - 1];
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  ExtractTemporaryFile('service-lifecycle.ps1');
+  Code := RunLifecycle('Prepare');
+  FreshInstall := Code = 10;
+  Prepared := Code = 0;
+  if FreshInstall or (Code = 0) then
+    Result := ''
+  else
+    Result := LifecycleMessage(Code);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Phase: String;
+  Code: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
-    MsgBox(
-      'Balanza Service se ha instalado correctamente.' + #13#10 + #13#10 +
-      'El servicio WebSocket esta disponible en:' + #13#10 +
-      '  ws://127.0.0.1:3333' + #13#10 + #13#10 +
-      'Para cambiar el puerto COM de la balanza:' + #13#10 +
-      '  1. Edite el archivo config.json en la carpeta de instalacion' + #13#10 +
-      '  2. Reinicie el servicio desde el menu de inicio' + #13#10 + #13#10 +
-      'El servicio se iniciara automaticamente con Windows.',
-      mbInformation, MB_OK
-    );
+    if FreshInstall then Phase := 'Fresh' else Phase := 'Upgrade';
+    Code := RunLifecycle(Phase);
+    if Code <> 0 then
+      RaiseException(LifecycleMessage(Code));
+    Completed := True;
   end;
 end;
 
-// Verificar servicio al desinstalar
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+// Si Prepare detuvo el servicio y la instalacion no termino (error, cancelacion), restaurar y arrancar.
+procedure DeinitializeSetup();
+var
+  Code: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if Prepared and not Completed then
   begin
-    MsgBox(
-      'Balanza Service se ha desinstalado correctamente.' + #13#10 + #13#10 +
-      'El servicio de Windows ha sido eliminado.',
-      mbInformation, MB_OK
-    );
+    Code := RunLifecycle('Rollback');
+    if (Code <> 0) and not WizardSilent then
+      MsgBox(LifecycleMessage(Code), mbError, MB_OK);
   end;
 end;
 
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    Code := RunLifecycle('Uninstall');
+    if Code <> 0 then
+      RaiseException(LifecycleMessage(Code));
+  end;
+end;
