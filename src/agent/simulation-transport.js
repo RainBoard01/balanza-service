@@ -2,22 +2,29 @@
 
 const { request: httpsRequest } = require('node:https');
 const { Readable } = require('node:stream');
+const { X509Certificate } = require('node:crypto');
 
 // A wrapper, bound function or proxy cannot inherit a transport's authority.
 const transports = new WeakMap();
 
 function trustedTransport(request, profiles) {
-  const origin = transports.get(request);
-  return origin === null || (origin !== undefined && profiles.every(([, url]) => url === origin));
+  const targets = transports.get(request);
+  return targets === null || (targets !== undefined && profiles.every(([env, url]) => {
+    const target = targets.get(url);
+    return target && (!target.env || target.env === env);
+  }));
 }
 
 function scriptedTransport(fixtures) {
-  const script = structuredClone(fixtures);
+  // Clone each route independently: one fixture array can describe several queues.
+  const script = new Map(Object.entries(fixtures).map(([origin, profile]) => [origin,
+    Object.fromEntries(Object.entries(profile).map(([key, value]) => [key, structuredClone(value)])),
+  ]));
   const history = [];
   async function request(url, { headers, method, redirect, body }) {
     const { origin, pathname } = new URL(url);
     const route = pathname.split('/').at(-1);
-    const profile = script[origin];
+    const profile = script.get(origin);
     const authenticated = typeof profile?.agentToken === 'string' &&
       headers.Authorization === `Bearer ${profile.agentToken}`;
     // Never expose registration codes, bearer values or live request objects.
@@ -28,6 +35,7 @@ function scriptedTransport(fixtures) {
     } else {
       history.push({ url, options });
     }
+    if (history.length > 64) history.shift();
     const entries = profile?.[route];
     const reply = Array.isArray(entries) ? entries.shift() : entries;
     if (!reply || reply.lost) throw Error('Sin respuesta simulada.');
@@ -39,28 +47,45 @@ function scriptedTransport(fixtures) {
   return Object.freeze(request);
 }
 
-function loopbackTransport(origin) {
-  const target = new URL(origin);
-  if (target.origin !== origin || target.protocol !== 'https:' || target.hostname !== '127.0.0.1') {
-    throw new TypeError('Se requiere un origen HTTPS local.');
+function loopbackTransport(origins, ca) {
+  const entries = typeof origins === 'string' ? [[null, origins]] : Object.entries(structuredClone(origins));
+  const targets = new Map();
+  if (!entries.length) throw new TypeError('Se requiere un origen HTTPS local.');
+  for (const [env, origin] of entries) {
+    if (![null, 'production', 'training'].includes(env) || typeof origin !== 'string' ||
+        !/^https:\/\/127\.0\.0\.1(?::\d{1,5})?$/.test(origin) || new URL(origin).origin !== origin || targets.has(origin)) {
+      throw new TypeError('Se requiere un origen HTTPS local distinto por entorno.');
+    }
+    targets.set(origin, { env, port: new URL(origin).port || 443 });
+  }
+  if (ca !== undefined) {
+    try {
+      if (typeof ca !== 'string' || !/^-----BEGIN CERTIFICATE-----[\r\nA-Za-z0-9+/=]+-----END CERTIFICATE-----\s*$/.test(ca)) {
+        throw new TypeError();
+      }
+      ca = new X509Certificate(ca).toString();
+    } catch { throw new TypeError('Certificado de prueba inválido.'); }
   }
   async function request(url, { headers, body, signal }) {
     const endpoint = new URL(url);
-    if (endpoint.origin !== origin || !/^\/api\/print-agents\/(register|heartbeat|discover)$/.test(endpoint.pathname)) {
+    const target = targets.get(endpoint.origin);
+    if (!target || url !== endpoint.origin + endpoint.pathname ||
+        !/^\/api\/print-agents\/(register|heartbeat|discover)$/.test(endpoint.pathname)) {
       throw new TypeError('Destino local inválido.');
     }
     // No DNS, shared agent, custom dispatcher or redirect handling. TLS stays verified.
     return new Promise((resolve, reject) => {
       const req = httpsRequest({
-        hostname: '127.0.0.1', port: target.port || 443, path: endpoint.pathname,
+        hostname: '127.0.0.1', port: target.port, path: endpoint.pathname, ca,
         method: 'POST', headers, signal, agent: false, rejectUnauthorized: true,
       }, response => resolve({ status: response.statusCode, body: Readable.toWeb(response) }));
       req.on('error', reject);
       req.end(body);
     });
   }
-  transports.set(request, origin);
+  transports.set(request, targets);
   return Object.freeze(request);
 }
 
-module.exports = { scriptedTransport, loopbackTransport, trustedTransport };
+const isLoopback = request => transports.get(request) instanceof Map;
+module.exports = { scriptedTransport, loopbackTransport, trustedTransport, isLoopback };

@@ -5,7 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { version } = require('../../package.json');
 const windowsStore = require('./windows-store');
 const { createDiscovery } = require('./discovery');
-const { scriptedTransport, loopbackTransport, trustedTransport } = require('./simulation-transport');
+const { scriptedTransport, loopbackTransport, trustedTransport, isLoopback } = require('./simulation-transport');
 
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
 
@@ -63,20 +63,38 @@ function simulationStore(fixtures) {
   const installationId = randomUUID();
   const profiles = new Map();
   const failures = new Map();
-  for (const [env, { origin, registration, sequence, failWrite }] of Object.entries(structuredClone(fixtures))) {
+  const inbox = new Map();
+  function relink(env, origin, code) {
+    if (!profiles.has(env) || profiles.get(env).origin !== origin || !testOrigin(origin) ||
+        inbox.has(env) || typeof code !== 'string' || !/^\d{8}$/.test(code)) {
+      throw new TypeError('Entrega de código simulada inválida.');
+    }
+    inbox.set(env, { origin, code });
+  }
+  for (const [env, fixture] of Object.entries(structuredClone(fixtures))) {
+    const { origin, registration, sequence, failWrite, code } = fixture;
     profiles.set(env, { env, origin, installationId, registration, sequence });
     failures.set(env, failWrite);
+    if (code !== undefined) {
+      if (registration) throw new TypeError('No se admite código junto a una sesión.');
+      relink(env, origin, code);
+    }
   }
   const handle = Object.freeze({
     status(env) {
       const profile = profiles.get(env);
       return { sequence: structuredClone(profile?.sequence), linked: !!profile?.registration };
     },
+    relink,
   });
   simulationStores.set(handle, {
     identity: () => installationId,
     read: env => structuredClone(profiles.get(env)),
-    take: () => null,
+    take(env) {
+      const pending = inbox.get(env);
+      inbox.delete(env);
+      return pending;
+    },
     write(env, value) {
       const phase = value.registration ? 'restore' : 'reserve';
       if (failures.get(env) === phase) throw Error('Escritura simulada fallida.');
@@ -90,12 +108,13 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
   const simulation = discovery?.mode === 'simulator' ? { mode: 'simulator', adapter: discovery.adapter } : null;
   const synthetic = simulationStores.get(store);
-  if (simulation || synthetic) {
+  if (simulation || synthetic || isLoopback(request)) {
     if (!synthetic || request === globalThis.fetch || !trustedTransport(request, profiles) ||
       !profiles.every(([, origin]) => testOrigin(origin))) {
       throw new TypeError('La simulación requiere un entorno de prueba aislado.');
     }
     store = synthetic;
+    hostname = 'simulator';
   }
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
   const active = new Set();

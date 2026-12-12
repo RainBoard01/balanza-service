@@ -59,7 +59,7 @@ test('simulator rejects wrapped Windows storage and forged stores before IO', ()
   assert.deepEqual(request.history(), []);
   assert.ok(Object.isFrozen(store));
   assert.throws(() => simulationStore(wrapper));
-  assert.deepEqual(Object.keys(store), ['status']);
+  assert.deepEqual(Object.keys(store), ['status', 'relink']);
   assert.deepEqual(store.status('production'), { sequence: undefined, linked: true });
   assert.throws(() => { store.write = wrapper.write; }, TypeError);
   assert.throws(() => Object.defineProperty(store, 'read', { value: wrapper.read }), TypeError);
@@ -339,6 +339,73 @@ for (const status of [401, 403, 409]) {
     assert.deepEqual(await f.agent().tick(), { production: 'relink' });
     assert.equal(f.beats.length, 1);
     assert.equal(f.reports.length, 1);
+  });
+}
+
+test('synthetic codes are bound to their origin, consumed once and replaced only explicitly', async () => {
+  const code = '00001234';
+  const store = simulationStore({ production: { origin: production, code } });
+  const registration = { agentId: randomUUID(), agentToken: 'p'.repeat(43), sessionGeneration: 7 };
+  const request = scriptedTransport({ [production]: {
+    agentToken: registration.agentToken,
+    register: [{ lost: true }, { status: 201, body: registration }],
+    heartbeat: { body: { sessionGeneration: 7, lastHeartbeatAt: new Date().toISOString() } },
+    discover: { body: ack({ devices: [ready], sequence: 1, sessionGeneration: 7 }) },
+  } });
+  const agent = origin => createAgent({ origins: { production: origin }, store, request,
+    discovery: { mode: 'simulator', adapter: createSimulator() } });
+  assert.throws(() => store.relink('production', production, '12345678'), TypeError);
+  assert.deepEqual(await agent(training).tick(), { production: 'blocked' });
+  assert.deepEqual(request.history(), []);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await agent(production).tick(), { production: 'relink' });
+  assert.equal(request.history().length, 1);
+  assert.throws(() => store.relink('production', training, '12345678'), TypeError);
+  assert.throws(() => store.relink('production', production, 'bad'), TypeError);
+  store.relink('production', production, '12345678');
+  assert.deepEqual(await agent(production).tick(), online);
+  assert.deepEqual(store.status('production'), { sequence: 1, linked: true });
+  const history = request.history();
+  assert.equal(history.filter(r => r.url.endsWith('/register')).length, 2);
+  assert.equal(history.at(-1).options.authenticated, true);
+  for (const secret of [code, '12345678', registration.agentToken]) assert.ok(!JSON.stringify(history).includes(secret));
+});
+
+test('scripted response queues are independent and only the latest 64 requests are retained', async () => {
+  const shared = [{ status: 503 }];
+  const f = fixture({ production, training }, { production: shared, training: shared });
+  const agent = f.agent();
+  assert.deepEqual(await agent.tick(), { production: 'online', training: 'online' });
+  assert.equal(shared.length, 1);
+  for (let i = 0; i < 33; i++) await agent.tick();
+  assert.equal(f.request.history().length, 64);
+  assert.equal(f.reports.length, 0);
+});
+
+test('aliased successful scripts supply a separate response to both profiles', async () => {
+  const shared = [{ status: 200, body: { sessionGeneration: 7, lastHeartbeatAt: new Date().toISOString() } }];
+  const request = scriptedTransport({ [production]: { heartbeat: shared }, [training]: { heartbeat: shared } });
+  const registration = { agentId: randomUUID(), agentToken: 'p'.repeat(43), sessionGeneration: 7 };
+  const store = simulationStore({ production: { origin: production, registration },
+    training: { origin: training, registration: { ...registration, agentId: randomUUID(), agentToken: 't'.repeat(43) } } });
+  const agent = createAgent({ origins: { production, training }, store, request });
+  assert.deepEqual(await agent.tick(), { production: 'online', training: 'online' });
+  assert.equal(shared.length, 1);
+});
+
+for (const duplicate of ['nativeId', 'printerId']) {
+  test(`same-cardinality duplicate ${duplicate} invalidates the entire acknowledgement`, async () => {
+    const devices = [ready, { ...ready, serial: 'SIM-002', nativeId: 'sim:2' }];
+    const body = ack({ devices, sequence: 1, sessionGeneration: 7 });
+    body.devices[1].printerId = randomUUID();
+    const invalid = structuredClone(body);
+    invalid.sequence++;
+    invalid.devices[1][duplicate] = invalid.devices[0][duplicate];
+    const f = fixture({ production }, { production: [{ body }, { body: invalid }] });
+    const agent = f.agent({ mode: 'simulator', adapter: createSimulator({ devices }) });
+    await agent.tick();
+    assert.equal(agent.bindings('production').size, 2);
+    await agent.tick();
+    assert.equal(agent.bindings('production').size, 0);
   });
 }
 
