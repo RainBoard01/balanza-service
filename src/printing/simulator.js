@@ -13,6 +13,7 @@ const { createHash } = require('node:crypto');
  * @property {() => Promise<void>} close
  */
 
+const simulators = new WeakSet();
 const nativeId = 'sim:1';
 const transportErrors = new Map([
 	['preSend', { code: 'TRANSPORT_PRE_SEND', message: 'Fallo antes del envío.' }],
@@ -26,7 +27,9 @@ const transportErrors = new Map([
  *   setConnected: (value: boolean) => void, setMediaReady: (value: boolean) => void
  * }}
  */
-function createSimulator({ faults = [] } = {}) {
+function createSimulator({ faults = [], devices } = {}) {
+	// Discovery fixtures are data, never a user-supplied implementation.
+	const snapshot = structuredClone(devices);
 	const pending = [...faults];
 	if (pending.some(fault => !transportErrors.has(fault))) {
 		throw new TypeError('Fallo de simulación desconocido.');
@@ -48,7 +51,7 @@ function createSimulator({ faults = [] } = {}) {
 		return mediaReady ? 'ready' : 'error';
 	}
 
-	return {
+	const adapter = {
 		setConnected(value) {
 			checkOpen();
 			connected = value;
@@ -62,6 +65,7 @@ function createSimulator({ faults = [] } = {}) {
 		async discover() {
 			checkOpen();
 			if (!connected) return [];
+			if (snapshot !== undefined) return structuredClone(snapshot);
 			return [{
 				nativeId,
 				serial: 'SIM-001',
@@ -109,6 +113,8 @@ function createSimulator({ faults = [] } = {}) {
 			closed = true;
 		},
 	};
+	simulators.add(adapter);
+	return Object.freeze(adapter);
 }
 
-module.exports = { createSimulator };
+module.exports = { createSimulator, isSimulator: adapter => simulators.has(adapter) };

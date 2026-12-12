@@ -1,8 +1,11 @@
 'use strict';
 
 const os = require('node:os');
+const { randomUUID } = require('node:crypto');
 const { version } = require('../../package.json');
 const windowsStore = require('./windows-store');
+const { createDiscovery } = require('./discovery');
+const { scriptedTransport, loopbackTransport, trustedTransport } = require('./simulation-transport');
 
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
 
@@ -13,41 +16,99 @@ function validOrigin(origin) {
   } catch { return false; }
 }
 
+function testOrigin(origin) {
+  if (!validOrigin(origin)) return false;
+  const { hostname } = new URL(origin);
+  return ['localhost', '127.0.0.1', '[::1]'].includes(hostname) || /\.(invalid|test)$/.test(hostname);
+}
+
 function validSession(data) {
   return uuid(data?.agentId) && typeof data.agentToken === 'string' && /^[\w-]{43}$/.test(data.agentToken)
     && Number.isSafeInteger(data.sessionGeneration) && data.sessionGeneration > 0
     && Object.keys(data).length === 3;
 }
 
-async function json(response) {
+async function json(response, limit = 4096) {
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > 4096) throw Error('Invalid response');
+    if (size > limit) throw Error('Invalid response');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname }) {
+function backoff() {
+  let retryAt = 0;
+  let delay = 10000;
+  return {
+    ready: () => performance.now() >= retryAt,
+    fail() {
+      delay = Math.min(delay * 2, 160000);
+      retryAt = performance.now() + delay * (1 + Math.random() / 2);
+    },
+    reset() {
+      delay = 10000;
+      retryAt = 0;
+    },
+  };
+}
+
+// Only the opaque handle crosses the test boundary. Reusing it across agent
+// instances retains the same installation, credential fence and counters.
+const simulationStores = new WeakMap();
+
+function simulationStore(fixtures) {
+  const installationId = randomUUID();
+  const profiles = new Map();
+  const failures = new Map();
+  for (const [env, { origin, registration, sequence, failWrite }] of Object.entries(structuredClone(fixtures))) {
+    profiles.set(env, { env, origin, installationId, registration, sequence });
+    failures.set(env, failWrite);
+  }
+  const handle = Object.freeze({
+    status(env) {
+      const profile = profiles.get(env);
+      return { sequence: structuredClone(profile?.sequence), linked: !!profile?.registration };
+    },
+  });
+  simulationStores.set(handle, {
+    identity: () => installationId,
+    read: env => structuredClone(profiles.get(env)),
+    take: () => null,
+    write(env, value) {
+      const phase = value.registration ? 'restore' : 'reserve';
+      if (failures.get(env) === phase) throw Error('Escritura simulada fallida.');
+      profiles.set(env, structuredClone(value));
+    },
+  });
+  return handle;
+}
+
+function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery }) {
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
+  const simulation = discovery?.mode === 'simulator' ? { mode: 'simulator', adapter: discovery.adapter } : null;
+  const synthetic = simulationStores.get(store);
+  if (simulation || synthetic) {
+    if (!synthetic || request === globalThis.fetch || !trustedTransport(request, profiles) ||
+      !profiles.every(([, origin]) => testOrigin(origin))) {
+      throw new TypeError('La simulación requiere un entorno de prueba aislado.');
+    }
+    store = synthetic;
+  }
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
   const active = new Set();
+  const inventories = new Map();
   let identity;
   let timer;
   let shutdown;
 
   function connection([env, origin]) {
     let running;
-    let retryAt = 0;
-    let delay = 10000;
-
-    function offline() {
-      delay = Math.min(delay * 2, 160000);
-      retryAt = performance.now() + delay * (1 + Math.random() / 2);
-      return 'offline';
-    }
+    const retry = backoff();
+    const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
+    inventories.set(env, inventory);
 
     function post(route, data, token) {
       const body = JSON.stringify(data);
@@ -73,6 +134,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const pending = await store.take(env);
       const marker = { env, origin, installationId };
       let registration = saved?.registration;
+      if (pending == null && saved?.sequence !== undefined) {
+        if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0) return 'blocked';
+        marker.sequence = saved.sequence;
+      }
       if (pending != null) {
         if (pending.origin !== origin || typeof pending.code !== 'string' || !/^\d{8}$/.test(pending.code)) {
           return 'blocked';
@@ -90,18 +155,29 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           registration = await json(response);
           if (!validSession(registration)) return 'relink';
           await store.write(env, { ...marker, registration });
+          inventory.reset();
         } catch { return 'relink'; }
       }
       if (!registration) return saved ? 'relink' : 'unlinked';
       if (!validSession(registration)) return 'blocked';
 
-      // A crash or a failed write after rejection must never resurrect the bearer.
+      // Reserve before IO, in the same token-free fence as heartbeat. Gaps are safe.
+      const due = inventory.due();
+      if (due) {
+        if (marker.sequence === Number.MAX_SAFE_INTEGER) return 'blocked';
+        marker.sequence = (marker.sequence ?? 0) + 1;
+      }
       await store.write(env, marker);
       const state = await heartbeat(registration);
       if (state === 'relink') return state;
+      const result = due && state === 'online' && !shutdown
+        ? await inventory.report(registration, marker.sequence) : null;
+      if (result === 'relink') return 'relink';
       await store.write(env, { ...marker, registration });
+      if (!shutdown) inventory.publish(result);
       // A failed restoration must expose the marker on the very next tick.
-      return state === 'offline' ? offline() : state;
+      if (state === 'offline') retry.fail();
+      return state;
     }
 
     async function heartbeat({ agentToken, sessionGeneration }) {
@@ -113,8 +189,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           if (data.sessionGeneration === sessionGeneration) {
             if (typeof data.lastHeartbeatAt !== 'string' || !Number.isFinite(Date.parse(data.lastHeartbeatAt))
               || Object.keys(data).length !== 2) return 'offline';
-            delay = 10000;
-            retryAt = 0;
+            retry.reset();
             return 'online';
           }
         } else {
@@ -129,8 +204,9 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     }
 
     return () => {
-      if (performance.now() < retryAt) return [env, 'offline'];
+      if (!retry.ready()) return [env, 'offline'];
       if (!running) {
+        inventory.publish(null);
         running = update().catch(() => 'blocked').finally(() => {
           active.delete(running);
           running = undefined;
@@ -148,6 +224,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   }
   return {
     tick,
+    bindings(env) { return inventories.get(env)?.bindings() ?? new Map(); },
     start() {
       if (shutdown && active.size) return tick();
       shutdown = undefined;
@@ -156,6 +233,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     },
     stop() {
       if (shutdown) return active.size ? shutdown : Promise.resolve(true);
+      for (const inventory of inventories.values()) inventory.publish(null);
       clearInterval(timer);
       timer = undefined;
       let deadline;
@@ -168,4 +246,4 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   };
 }
 
-module.exports = { createAgent };
+module.exports = { createAgent, simulationStore, scriptedTransport, loopbackTransport };
