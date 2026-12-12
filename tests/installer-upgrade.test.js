@@ -8,6 +8,12 @@ const build = read('build-installer.ps1');
 const ci = read('../.github/workflows/build-installer.yml');
 assert.ok(fs.existsSync(path.join(__dirname, '../build/service-lifecycle.ps1')), 'CI needs the tracked lifecycle script');
 const lifecycle = read('service-lifecycle.ps1');
+const decisionsOf = () => lifecycle.match(/# Begin lifecycle decisions([\s\S]*?)# End lifecycle decisions/)[1];
+const adaptersOf = () => lifecycle.match(/# Begin security adapters([\s\S]*?)# End security adapters/)[1];
+// Service adapters (SCM, CIM, sockets) sit before the security adapters; neither is part of the decision block.
+const serviceOf = () => lifecycle.match(/# Begin service adapters([\s\S]*?)# End service adapters/)[1];
+const readDoc = () => fs.readFileSync(path.join(__dirname, '../docs/installer-upgrade.md'), 'utf8');
+
 
 test('lifecycle helper is extractable by Inno and the installed copy remains', () => {
 	const entries = iss.split(/\r?\n/).filter(line => line.startsWith('Source: "service-lifecycle.ps1"'));
@@ -38,20 +44,77 @@ test('decision block passes the PowerShell mock guard (PowerShell -match is case
 	assert.doesNotMatch(block, /Get-Service|\.exe" @|HKLM:|& |Start-Process/i);
 });
 
-test('Prepare orders registration, links, backup, hardening, verification, then stop; failures restore', () => {
-	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Assert-NoLinks \$Root[\s\S]+Protect-AndVerify[\s\S]+Stop-RegisteredService/);
-	assert.match(lifecycle, /function Protect-AndVerify[\s\S]+Backup-InstallAcl[\s\S]+Protect-Install[\s\S]+Assert-SafeTree[\s\S]+Restore-InstallAcl[\s\S]+Stop-Lifecycle 26[\s\S]+Stop-Lifecycle 25/);
-	for (const flag of ['/save', '/restore', '/reset', '/setowner', '/grant']) assert.ok(lifecycle.includes(flag), flag);
-	assert.match(lifecycle, /\/save \$file \/T \/C \/L/);
+test('Prepare migrates unless the marker, safe tree and no links allow an in-place upgrade; nothing is hardened in place', () => {
+	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Open-BackupDir \$BackupDir[\s\S]+Resolve-PendingMigration \$Root \$BackupDir[\s\S]+Test-FastPath \$Root \$sid \$BackupDir\)\) \{ return Invoke-Migration[\s\S]+Backup-InstallFiles[\s\S]+Stop-ForPhase \$Phase/);
+	assert.match(lifecycle, /function Test-FastPath[\s\S]+Test-MarkerMatch[\s\S]+Assert-NoLinks \$Root\s+Assert-SafeTree \$Root \$ServiceSid/);
+	assert.match(lifecycle, /function Test-MarkerMatch[\s\S]+\$marker\[0\] -eq \$id\.Key -and \$marker\[1\] -ieq \$Root -and \$id\.Final -ieq \$Root/);
 	assert.match(lifecycle, /\$BackupDir = \(Join-Path \$env:ProgramData 'BalanzaService-backup'\)/);
-	assert.match(lifecycle, /\{ New-ProtectedDirectory \$Dir /);
-	assert.doesNotMatch(lifecycle, /Set-Acl|Everyone|S-1-1-0/);
+	// D-01: every create is CreateDirectoryW through one strict adapter; an existing name is never adopted.
+	assert.equal((lifecycle.match(/CreateDirectoryW\(/g) || []).length, 2);
+	assert.doesNotMatch(lifecycle, /Directory\]::CreateDirectory\([^)]*,|New-Item -ItemType Directory -Path \$Root/);
+	assert.match(lifecycle, /if \(\$result\) \{ throw "create failed \$result" \}/);
+	// Item 7: the in-place hardening path is gone.
+	assert.doesNotMatch(lifecycle, /icacls|Protect-Install|Protect-AndVerify|Invoke-Icacls|Backup-InstallAcl|Restore-InstallAcl|SetAccessControl|Stop-Lifecycle 26/i);
+	assert.doesNotMatch(lifecycle, /Set-Acl|Everyone|S-1-1-0|-Recurse/);
+	// Remove-Item only deletes a single state file or one node of the reparse-refusing walker.
+	assert.doesNotMatch(lifecycle, /Copy-Item/);
+	assert.equal((lifecycle.match(/Remove-Item/g) || []).length, 2);
+});
+
+test('an unverifiable or un-undoable root never starts: sc.exe disables it, nothing starts, the next Prepare recovers (B1, A1, A2, A4)', () => {
+	const decisions = decisionsOf();
+	const disabled = decisions.match(/function Stop-Disabled[\s\S]+?\n\}\n/)[0];
+	assert.match(disabled, /Disable-ServiceStart[\s\S]+DISABLE FAILED[\s\S]+Stop-Lifecycle 30/);
+	assert.doesNotMatch(disabled, /Invoke-Nssm|start BalanzaService/);
+	assert.match(serviceOf(), /function Disable-ServiceStart \{\s+& "\$env:SystemRoot\\System32\\sc\.exe" config BalanzaService start= disabled/);
+	assert.match(serviceOf(), /function Enable-ServiceStart \{\s+& "\$env:SystemRoot\\System32\\sc\.exe" config BalanzaService start= auto/);
+	const undo = decisions.match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
+	assert.match(undo, /Test-MarkerMatch \$Root \$BackupDir[\s\S]+previous tree not found, see \$BackupDir\\intent\.txt[\s\S]+Restore-ServiceStart \$Root \$intent\.Key[\s\S]+catch \{ Stop-Disabled/);
+	assert.doesNotMatch(undo, /Stop-Lifecycle 30|Invoke-Nssm/);
+	assert.match(decisions, /function Restore-Previous[\s\S]+catch \{ if \(\(Get-FailureCode \$_\) -ne 30\) \{ Stop-Disabled 'rollback failed' \}; throw \}/);
+	assert.match(decisions, /function Restore-ServiceStart[\s\S]+-ne 'Disabled'[\s\S]+\$found\.Key -ne \$Identity[\s\S]+Enable-ServiceStart/);
+	assert.match(decisions, /function Resolve-PendingMigration[\s\S]+Read-ServiceStatus\) -eq 'Running' -and \(Test-MarkerMatch[\s\S]+Complete-Migration[\s\S]+Undo-Migration/);
+	assert.match(decisions, /function Open-BackupDir[\s\S]+LC\$\(Get-FailureCode \$_\) backup folder \$Dir"; throw/);
+	assert.match(adaptersOf(), /result == 123 \|\| result == 87 \|\| result == 161\) result = RenameTo\(handle, @"\\\?\?\\" \+ newPath\)/);
+	const message = code => iss.match(new RegExp('\\n    ' + code + ': Result := ([^\\n]+)'))[1];
+	assert.ok(/deshabilit/.test(message(30)) && !/inicie/i.test(message(30)) && message(30).includes('intent.txt'));
+	for (const code of [20, 27]) assert.ok(message(code).includes('%ProgramData%\\BalanzaService-backup') && /administrador/.test(message(code)), String(code));
+	const mock = fs.readFileSync(path.join(__dirname, 'installer-upgrade.test.ps1'), 'utf8');
+	for (const text of ['move-back,move-back,disable', "$moveBackResult = 183", "$startMode -ne 'Disabled'", 'bverify,write-intent,verify,files,verify,publish,stop,stopped', "'bverify,disable'", 'LC20 backup folder C:']) assert.ok(mock.includes(text), text);
+	for (const text of ['sc config BalanzaService start= disabled', 'DISABLE FAILED', 'intent.txt', 'start= auto', '161', 'la carpeta nombrada en el registro']) assert.ok(readDoc().includes(text), text);
+	assert.doesNotMatch(readDoc(), /tras endurecer y verificar/);
+});
+
+test('migration pins the root, checks config.json on one handle, writes the intent before the rename, then recreates strictly', () => {
+	const migration = decisionsOf().match(/function Invoke-Migration[\s\S]+?\n\}\n/)[0];
+	assert.match(migration, /Open-PinnedRoot[\s\S]+Read-PinnedIdentity[\s\S]+Stop-Lifecycle 21[\s\S]+Read-ConfigBytes[\s\S]+Stop-Lifecycle 37[\s\S]+Assert-ConfigJson[\s\S]+Write-Intent[\s\S]+Stop-ForPhase 'Prepare'[\s\S]+Move-Pinned[\s\S]+Resume-AfterFailedStop 35[\s\S]+New-ProtectedRoot[\s\S]+New-ProtectedTree[\s\S]+Write-NewFile[\s\S]+Assert-SafeTree[\s\S]+Write-RootMarker[\s\S]+Undo-Migration[\s\S]+36[\s\S]+38[\s\S]+return 11/);
+	assert.doesNotMatch(migration, /logs/i);
+	const adapters = adaptersOf();
+	for (const token of ['flags | 0x00200000', 'SetFileInformationByHandle', 'GetFinalPathNameByHandleW', 'ConvertStringSecurityDescriptorToSecurityDescriptorW',
+		'id.Links != 1', 'file too large', '[IO.FileMode]::CreateNew', '[IO.FileShare]::None', 'StringComparison.OrdinalIgnoreCase', '65536', "'O:BA'", '0x1301bf']) assert.ok(adapters.includes(token), token);
+	assert.match(adapters, /public static byte\[\] ReadSmallFile\(string path, string expectedFinal, int limit\)[\s\S]+Open\(path, 0x80000000u, 1, 0\)/);
+	assert.match(adapters, /forRename \? 0x10080u : 0x80u, 7, 0x02000000[\s\S]+function Open-PinnedDirectory/);
+	assert.doesNotMatch(adapters.match(/@'[\s\S]+?\n'@/)[0], /\$"|nameof|\?\.|=>|out var/);
+});
+
+test('rollback and recovery: the previous tree comes back by FileId, whatever holds the name moves aside, nothing is deleted', () => {
+	const undo = decisionsOf().match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
+	assert.match(undo, /Phase -eq 'committed'[\s\S]+\$current\.Key -eq \$intent\.Key[\s\S]+\$previous\.Key -eq \$intent\.Key[\s\S]+Move-WithRetry \$Root "\$Root\.new-[\s\S]+Move-WithRetry \$old \$Root \$intent\.Key[\s\S]+marker\.txt[\s\S]+intent\.txt[\s\S]+Stop-Disabled/);
+	assert.doesNotMatch(undo, /Remove-Item|Remove-TreeNoLinks|Copy-/);
+	assert.match(decisionsOf(), /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Undo-Migration[\s\S]+Test-FastPath[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
+	// Recursive file operations exist only as the walkers, which refuse a reparse point and never descend into it.
+	for (const walker of ['Copy-TreeNoLinks', 'Remove-TreeNoLinks']) {
+		const body = adaptersOf().match(new RegExp('function ' + walker + '[\\s\\S]+?\\n\\}\\n'))[0];
+		assert.match(body, /ReparsePoint\) \{ throw "link/);
+	}
+	assert.match(iss, /Migrated := Code = 11;\s+Prepared := \(Code = 0\) or Migrated;/);
+	assert.match(iss, /function IsInPlacePrepared\(\): Boolean;\s+begin\s+Result := Prepared and not Migrated;/);
 });
 
 test('every failure class has a distinct code, a Spanish installer message and a log line', () => {
-	for (const code of [20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]) {
+	for (const code of [20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38]) {
 		if (code === 31) { assert.ok(iss.includes('Result := 31') && iss.includes('    31: Result :='), 'hash code'); continue; }
-		assert.ok(lifecycle.includes('Stop-Lifecycle ' + code), 'lifecycle ' + code);
+		assert.match(lifecycle, new RegExp(code === 36 || code === 38 ? '\\{ ' + code + ' \\}' : code === 33 ? '\\[int\\]\\$Code = 33' : '(Stop-Lifecycle|Resume-AfterFailedStop) ' + code + '\\b'), 'lifecycle ' + code);
 		assert.ok(new RegExp('\\n    ' + code + ': Result :=').test(iss), 'message ' + code);
 	}
 	assert.ok(iss.includes('    24: Result :=') && lifecycle.includes('TimeoutException'));
@@ -61,20 +124,27 @@ test('every failure class has a distinct code, a Spanish installer message and a
 	assert.match(iss, /Code := RunLifecycle\(Phase\);\s+if Code <> 0 then\s+RaiseException\(LifecycleMessage\(Code\)\)/);
 	assert.match(iss, /Code := RunLifecycle\('Uninstall'\);\s+if Code <> 0 then\s+RaiseException\(LifecycleMessage\(Code\)\)/);
 	assert.doesNotMatch(lifecycle, /(Password|Credential|ObjectName\s*\$|\$account\)? *\|)/);
+	assert.ok(!iss.includes('    26: Result :=') && !lifecycle.includes('Stop-Lifecycle 26'), 'code 26 is retired');
+	assert.match(iss, /35: Result := [^\n]*cierre ventanas o programas que usan la carpeta/);
 });
 
 test('real ACL test is confined to a fresh TEMP folder and never touches services or the registry', () => {
 	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
 	assert.match(real, /Join-Path \$env:TEMP/);
-	assert.doesNotMatch(real, /HKLM:|Get-Service|New-Service|sc\.exe|nssm|C:\\BalanzaService/i);
-	for (const marker of ['security adapters', 'lifecycle decisions']) assert.ok(real.includes(marker), marker);
+	assert.doesNotMatch(real, /HKLM:|Get-Service|New-Service|(Start|Stop)-Service\b|sc\.exe|C:\\BalanzaService/i);
+	for (const marker of ['service adapters', 'security adapters', 'lifecycle decisions']) assert.ok(real.includes(marker), marker);
 	assert.match(real, /SKIP/);
+	assert.match(real, /function Remove-Link[\s\S]+File\]::Delete/);
+	assert.doesNotMatch(real, /try \{ \[IO\.Directory\]::Delete\(\$link\)/);
 });
 
-test('docs state the applied ACL, backup and restore commands, manual fallback and pending units', () => {
+test('docs state the ACL, the marker fast path, the migration, recovery, residual risks and manual cleanup', () => {
 	const doc = fs.readFileSync(path.join(__dirname, '../docs/installer-upgrade.md'), 'utf8');
-	for (const text of ['D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', '/save', '/restore', 'BalanzaService-backup',
-		'Authenticated Users', 'InstallDelete', 'logger.js', 'Configurar', 'reiniciar-servicio.cmd', 'installer-acl-real.test.ps1']) assert.ok(doc.includes(text), text);
+	for (const text of ['D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'BalanzaService-backup', 'Authenticated Users', 'InstallDelete', 'IsInPlacePrepared',
+		'logger.js', 'Configurar', 'reiniciar-servicio.cmd', 'installer-acl-real.test.ps1', 'marker.txt', 'intent.txt', 'FileId', '.old-<guid>', '.new-<guid>', 'CreateDirectoryW',
+		'«Ver Logs» empieza vacío', 'cierre ventanas o programas que usan la carpeta', 'Limpieza manual', 'R-01', 'R-02', 'R-03', 'R-04', 'R-05', 'R-06', 'R1 (juez A)', 'reiniciar la estación',
+		'código 26 está retirado', 'HEALTH probe failed', '$RemovalAttempts', 'HARDLINK-TOCTOU-v1']) assert.ok(doc.includes(text), text);
+	assert.doesNotMatch(doc, /Riesgo conocido \(pendiente\)|\/save|\/restore/);
 });
 
 const releaseJob = '\n   release:\n      name: Publish Installer';
@@ -112,7 +182,7 @@ test('one validated version include; CI event values are data, not shell code', 
 
 
 test('existing service: validate registered paths before stopping, never reinstall on upgrade', () => {
-	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Stop-RegisteredService/);
+	assert.match(lifecycle, /Assert-Registration \$Root[\s\S]+Stop-ForPhase \$Phase/);
 	for (const key of ['ImagePath', 'Application', 'AppDirectory']) assert.ok(lifecycle.includes(key));
 	assert.match(lifecycle, /GetFullPath/);
 	assert.match(lifecycle, /if \(\$Phase -eq 'Fresh'\) \{\s+Invoke-Nssm install/);
@@ -125,7 +195,7 @@ test('only missing permits fresh; stop, start, removal and command failures chec
 	assert.match(lifecycle, /WaitForStatus\(\$Status/);
 	assert.match(lifecycle, /Wait-Service 'Stopped'/);
 	assert.match(lifecycle, /function Confirm-Running \{ Wait-Service 'Running' \}/);
-	assert.match(lifecycle, /Invoke-Nssm remove[\s\S]+Read-ServiceCode/);
+	assert.match(lifecycle, /Invoke-Nssm remove BalanzaService confirm\s+Confirm-Removed/);
 	assert.match(iss, /PrepareToInstall[\s\S]+RunLifecycle\('Prepare'\)[\s\S]+FreshInstall := Code = 10/);
 });
 
@@ -145,14 +215,52 @@ test('manual restart accepts stopped, rejects errors and verifies running', () =
 	assert.match(lifecycle, /'Running','Paused'[\s\S]+'Stopped','StopPending'/);
 });
 
-test('staged config is copied once on fresh installation and never replaces station bytes', () => {
-	assert.match(build, /Copy-Item .*"config\.json".*\$appDir "config\.json"/);
-	const files = iss.split(/\r?\n/).filter(line => line.startsWith('Source: "staging\\app\\'));
+test('station config.json is never overwritten by construction: the default is staged outside staging\\app and installed by name on fresh installs only', () => {
+	assert.match(build, /Copy-Item \(Join-Path \$ROOT_DIR "config\.json"\) \(Join-Path \$BUILD_DIR "config\.default\.json"\)\s+if \(Test-Path -LiteralPath \(Join-Path \$appDir "config\.json"\)\) \{ throw/);
+	assert.doesNotMatch(build, /\$appDir "config\.json"\)\s*$/m);
+	assert.match(ci, /Copy-Item "config\.json" "build\\staging\\config\.default\.json"\s+if \(Test-Path "build\\staging\\app\\config\.json"\) \{ throw/);
+	assert.match(read('verify-artifacts.ps1'), /'version\.iss','config\.default\.json'/);
+	const files = iss.split(/\r?\n/).filter(line => /^Source: "staging\\(app\\\*|config\.default\.json)"/.test(line));
+	assert.equal(files.length, 2);
+	assert.ok(iss.includes('Source: "staging\\config.default.json"; DestDir: "{app}\\app"; DestName: "config.json"; Flags: onlyifdoesntexist; Check: IsFreshInstall'));
+	assert.ok(!iss.includes('Source: "staging\\app\\config.json"'));
 	for (const [fresh, existing, expected] of [[true, false, 1], [true, true, 0], [false, true, 0], [false, false, 0]]) {
 		const copies = files.filter(line => !line.includes('Excludes: "\\config.json"') &&
 			(fresh || !line.includes('Check: IsFreshInstall')) && (!existing || !line.includes('onlyifdoesntexist')));
 		assert.equal(copies.length, expected);
 	}
+	assert.ok(readDoc().includes('config.default.json'));
+});
+
+test('{app} is validated before any elevated Exec: no quote, percent sign or control character (code 39)', () => {
+	const safe = iss.match(/function IsSafeAppDir\(\): Boolean;[\s\S]+?\nend;/)[0];
+	assert.match(safe, /ExpandConstant\('\{app\}'\)[\s\S]+Dir\[I\] = '"'\) or \(Dir\[I\] = '%'\) or \(Ord\(Dir\[I\]\) < 32\)/);
+	const run = iss.match(/function RunLifecycle\(Phase: String\): Integer;[\s\S]+?\nend;/)[0];
+	assert.ok(run.indexOf('IsSafeAppDir()') > 0 && run.indexOf('IsSafeAppDir()') < run.indexOf('Exec('));
+	assert.match(run, /not IsSafeAppDir\(\) then\s+begin\s+Result := 39;\s+Exit;/);
+	assert.ok(iss.indexOf('function IsSafeAppDir') < iss.indexOf('function RunLifecycle'));
+	assert.match(iss, /\n    39: Result := 'La carpeta de instalacion contiene comillas/);
+});
+
+test('the log line shown to the user is only an LC<code> <detail> line; docs say so', () => {
+	assert.match(iss, /function IsLifecycleLine\(Line: String\): Boolean;[\s\S]+Copy\(Line, 1, 2\) <> 'LC'[\s\S]+Result := Line\[I\] = ' '/);
+	assert.match(iss, /if IsLifecycleLine\(Lines\[GetArrayLength\(Lines\) - 1\]\) then\s+Result := Result \+ #13#10 \+ Lines\[GetArrayLength\(Lines\) - 1\];/);
+	assert.doesNotMatch(iss, /\n    Result := Result \+ #13#10 \+ Lines/);
+	assert.ok(readDoc().includes('solo se muestra si es una línea `LC<código> <detalle>`'));
+});
+
+test('real NSSM 2.24 registration is <root>\\nssm.exe with no arguments; any other ImagePath fails closed with 22', () => {
+	const check = decisionsOf().match(/function Assert-Registration[\s\S]+?\n\}\n/)[0];
+	assert.match(check, /\$raw -replace '\^"\(\[\^"\]\+\)"\$', '\$1'/);
+	assert.doesNotMatch(check, /Split|-split|\.Split\(|\[0\]/);
+	// Same normalisation as the helper, applied to the real unquoted form and to argument-carrying forms.
+	const accepts = (raw, leaf = 'nssm.exe') => raw.replace(/^"([^"]+)"$/, '$1').toLowerCase().replace(/\\$/, '') === ('c:\\balanza\\' + leaf);
+	assert.ok(accepts('C:\\Balanza\\nssm.exe') && accepts('"C:\\Balanza\\nssm.exe"'));
+	assert.ok(!accepts('C:\\Balanza\\nssm.exe BalanzaService') && !accepts('"C:\\Balanza\\nssm.exe" BalanzaService'));
+	const mock = fs.readFileSync(path.join(__dirname, 'installer-upgrade.test.ps1'), 'utf8');
+	assert.match(mock, /\$paths\.ImagePath = 'C:\\Scale\\nssm\.exe'; Check Prepare 0/);
+	assert.match(mock, /\$paths\.ImagePath = 'C:\\Scale\\nssm\.exe BalanzaService'; Check Prepare 22 ''/);
+	for (const text of ['sin argumentos', 'sonda de la estación 2026-12-12', 'src/agent/profile-store.ps1', 'falla cerrado con el código 22']) assert.ok(readDoc().includes(text), text);
 });
 
 test('fresh NSSM defaults and optional wizard retained; uninstall still removes service', () => {
@@ -169,16 +277,16 @@ test('every action is pinned to a full commit SHA with its tag as a comment', ()
 
 test('binary backup precedes the stop; failed start rolls back, restarts and confirms Running', () => {
 	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback'\)/);
-	assert.match(lifecycle, /function Protect-AndVerify[\s\S]+Assert-SafeTree \$Root \$ServiceSid[\s\S]+Backup-InstallFiles[\s\S]+Assert-SafeTree \(Join-Path \$BackupDir 'files\.new'\) ''[\s\S]+Publish-InstallBackup \$BackupDir[\s\S]+function Resume-AfterFailedStop/);
+	assert.match(lifecycle, /Backup-InstallFiles \$Root \$BackupDir\s+Assert-SafeTree \(Join-Path \$BackupDir 'files\.new'\) ''\s+Publish-InstallBackup \$BackupDir\s+\} catch \{ Stop-Lifecycle 27[\s\S]+Stop-ForPhase \$Phase/);
 	for (const item of ['node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\\src', 'app\\node_modules', 'READY']) assert.ok(lifecycle.includes(item), item);
-	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Lifecycle 30/);
+	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
 	assert.match(lifecycle, /\$Phase -eq 'Upgrade'[\s\S]+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
-	assert.match(lifecycle, /\$Phase -eq 'Rollback'[\s\S]+Restore-Previous/);
+	assert.match(lifecycle, /\$Phase -eq 'Rollback'\) \{ Restore-Previous/);
 	assert.match(iss, /procedure DeinitializeSetup\(\);[\s\S]+Prepared and not Completed[\s\S]+RunLifecycle\('Rollback'\)/);
 	assert.match(iss, /Completed := True/);
 	const deletes = iss.split('[InstallDelete]')[1].split(/^\[/m)[0];
-	for (const dir of ['app\\src', 'app\\node_modules']) assert.match(deletes, new RegExp('Name: "\\{app\\}\\\\' + dir.replace('\\', '\\\\') + '"; Check: IsPrepared'));
-	assert.match(iss, /Prepared := Code = 0/);
+	for (const dir of ['app\\src', 'app\\node_modules']) assert.match(deletes, new RegExp('Name: "\\{app\\}\\\\' + dir.replace('\\', '\\\\') + '"; Check: IsInPlacePrepared'));
+	assert.doesNotMatch(deletes, /Check: IsPrepared/);
 });
 
 test('Inno 6 event prototypes: DeinitializeSetup is a procedure; no other event returns a wrong type', () => {
@@ -214,7 +322,7 @@ test('install root guard runs before any ACL read: drive, UNC and system roots a
 	const decisions = lifecycle.match(/# Begin lifecycle decisions([\s\S]*?)# End lifecycle decisions/)[1];
 	assert.match(decisions, /function Get-InstallRoot[\s\S]+\^\[A-Za-z\]:\\\\\[\^\\\\\][\s\S]+Stop-Lifecycle 32/);
 	assert.match(decisions, /function Invoke-Lifecycle[^\n]*\n\s+\$Root = Get-InstallRoot \$Root\n\s+\$exists = Test-RegisteredService/);
-	for (const fn of ['Assert-Registration', 'Protect-AndVerify', 'Initialize-FreshRoot']) {
+	for (const fn of ['Assert-Registration', 'Initialize-FreshRoot']) {
 		assert.match(decisions, new RegExp('function ' + fn + '\\([^\\n]*\\{\\n\\s+(\\$Root = |\\$null = )Get-InstallRoot \\$Root'), fn);
 	}
 	// Raw GetFullPath(...).TrimEnd turns 'C:\' into 'C:' (cwd-relative): only Get-FullRoot, the guard and the registered-path
@@ -231,31 +339,25 @@ test('hard links inside the tree are refused with 21 before any hardening', () =
 	for (const token of ['GetFileInformationByHandle', 'Add-Type', '0x02000000', '0x00200000', 'function Read-HardLinkedPaths']) assert.ok(adapters.includes(token), token);
 	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
 	assert.match(real, /mklink \/H/);
-	assert.match(real, /Expect-Code 21 \{ Invoke-Lifecycle 'Prepare'/);
+	assert.match(real, /Expect-Code 21 \{ Assert-NoLinks/);
 });
 
 test('parts absent at baseline are optional: READY is a manifest and restore removes what the upgrade added', () => {
 	const adapters = lifecycle.match(/# Begin security adapters([\s\S]*?)# End security adapters/)[1];
 	assert.match(adapters, /\$OptionalParts = 'service-lifecycle\.ps1'/);
 	assert.match(adapters, /function Backup-InstallFiles[\s\S]+\$part -in \$OptionalParts\) \{ continue \}[\s\S]+Set-Content -LiteralPath "\$stage\\READY" -Value \$done/);
-	assert.match(adapters, /function Restore-InstallFiles[\s\S]+Incomplete binary backup[\s\S]+Remove-Item -LiteralPath "\$Root\\\$part" -Force/);
+	assert.match(adapters, /function Restore-InstallFiles[\s\S]+Incomplete binary backup[\s\S]+Remove-TreeNoLinks "\$Root\\\$part"/);
 	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
 	assert.match(real, /Baseline layout[\s\S]+Save-Backup[\s\S]+READY[\s\S]+Restore-InstallFiles[\s\S]+helper absent/i);
 	assert.match(real, /required part missing fails closed/i);
 });
 
-const decisionsOf = () => lifecycle.match(/# Begin lifecycle decisions([\s\S]*?)# End lifecycle decisions/)[1];
-const adaptersOf = () => lifecycle.match(/# Begin security adapters([\s\S]*?)# End security adapters/)[1];
-// Service adapters (SCM, CIM, sockets) sit before the security adapters; neither is part of the decision block.
-const serviceOf = () => lifecycle.split('# Begin security adapters')[0];
-const readDoc = () => fs.readFileSync(path.join(__dirname, '../docs/installer-upgrade.md'), 'utf8');
-
-test('Prepare that cannot stop the service resumes it with the hardened ACL kept: 33 resumed, 34 unconfirmed', () => {
+test('Prepare that cannot stop the service resumes it with nothing moved: 33 resumed, 34 unconfirmed; the stop error is logged first', () => {
 	const decisions = decisionsOf();
-	assert.match(decisions, /\$Phase -eq 'Prepare' -and \(Get-FailureCode \$stopError\) -ne 23\) \{ Resume-AfterFailedStop \}\s+throw \$stopError/);
-	const resume = decisions.match(/function Resume-AfterFailedStop \{([\s\S]*?)\n\}/)[1];
-	assert.match(resume, /Read-ServiceStatus[\s\S]+Stop-ServiceForRollback; Invoke-Nssm start BalanzaService[\s\S]+Confirm-Running[\s\S]+Stop-Lifecycle 34[\s\S]+Stop-Lifecycle 33/);
-	assert.doesNotMatch(resume, /Restore-Install/);
+	assert.match(decisions, /function Stop-ForPhase[\s\S]+\$Phase -eq 'Prepare' -and \(Get-FailureCode \$stopError\) -ne 23\) \{\s+Write-LifecycleLog "STOP failed LC[\s\S]+Resume-AfterFailedStop\s+\}\s+throw \$stopError/);
+	const resume = decisions.match(/function Resume-AfterFailedStop[\s\S]*?\n\}\n/)[0];
+	assert.match(resume, /Read-ServiceStatus[\s\S]+Stop-ServiceForRollback; Invoke-Nssm start BalanzaService[\s\S]+Confirm-Running[\s\S]+Stop-Lifecycle 34[\s\S]+Stop-Lifecycle \$Code \$Detail/);
+	assert.doesNotMatch(resume, /Restore-Install|Undo-Migration/);
 	assert.match(serviceOf(), /function Read-ServiceStatus[\s\S]+Get-Service/);
 	for (const text of ['código 33', 'código 34']) assert.ok(readDoc().includes(text), text);
 });
@@ -263,10 +365,10 @@ test('Prepare that cannot stop the service resumes it with the hardened ACL kept
 test('binary backup is built in files.new and swapped by rename; a broken source never touches the last good copy', () => {
 	const adapters = adaptersOf();
 	const backup = adapters.match(/function Backup-InstallFiles[\s\S]+?\n\}\n/)[0];
-	assert.doesNotMatch(backup, /Remove-Item -LiteralPath \$target/);
-	assert.match(backup, /files\.old[\s\S]+Rename-Item[\s\S]+Missing \$part[\s\S]+Remove-Item -LiteralPath \$stage[\s\S]+Copy-Item[\s\S]+READY[\s\S]+Incomplete copy/);
+	assert.doesNotMatch(backup, /Remove-TreeNoLinks \$target/);
+	assert.match(backup, /files\.old[\s\S]+Rename-Item[\s\S]+Missing \$part[\s\S]+Remove-TreeNoLinks \$stage[\s\S]+Copy-TreeNoLinks[\s\S]+READY[\s\S]+Incomplete copy/);
 	const publish = adapters.match(/function Publish-InstallBackup[\s\S]+?\n\}\n/)[0];
-	assert.match(publish, /Rename-Item -LiteralPath \$target -NewName 'files\.old'[\s\S]+-NewName 'files'[\s\S]+Remove-Item -LiteralPath \$old/);
+	assert.match(publish, /Rename-Item -LiteralPath \$target -NewName 'files\.old'[\s\S]+-NewName 'files'[\s\S]+Remove-TreeNoLinks \$old/);
 	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
 	assert.match(real, /existing READY backup changed by a broken source/);
 	assert.match(real, /interrupted swap not recovered/);
@@ -276,26 +378,24 @@ test('binary backup is built in files.new and swapped by rename; a broken source
 test('after Confirm-Running the upgrade checks service, child process and port through adapters; unhealthy rolls back', () => {
 	const decisions = decisionsOf();
 	assert.match(decisions, /\$HealthSamples = 20/);
-	assert.match(decisions, /Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root; return 0 \} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
-	assert.match(decisions, /function Confirm-Healthy[\s\S]+Read-ServiceHealth \$Root[\s\S]+child process restarted[\s\S]+port not listening/);
+	assert.match(decisions, /Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root; Complete-Migration \$Root \$BackupDir; return 0 \} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
+	assert.match(decisions, /function Confirm-Healthy[\s\S]+Read-ServiceHealth \$Root \} catch \{ Fail-Health "probe failed[\s\S]+child process restarted[\s\S]+\$accepted = \$true[\s\S]+\$configured -and !\$accepted\) \{ Fail-Health 'port not listening'/);
 	const adapters = serviceOf();
-	assert.match(adapters, /function Read-ServiceHealth[\s\S]+Win32_Service[\s\S]+ParentProcessId[\s\S]+CreationDate[\s\S]+app\\config\.json[\s\S]+ConnectAsync\('127\.0\.0\.1'/);
+	assert.match(adapters, /function Read-ServiceHealth[\s\S]+Win32_Service[\s\S]+ParentProcessId[\s\S]+CreationDate[\s\S]+Read-ServicePort \$Root[\s\S]+function Read-ServicePort[\s\S]+app\\config\.json[\s\S]+function Test-LoopbackPort[\s\S]+ConnectAsync\('127\.0\.0\.1'/);
 	assert.match(adapters, /function Wait-HealthInterval \{ Start-Sleep/);
 	assert.doesNotMatch(decisions, /Start-Sleep|Get-CimInstance|TcpClient/);
 	assert.ok(readDoc().includes('Confirm-Healthy'));
 });
 
-test('uninstall treats 1072 (marked for deletion) after nssm remove as removed', () => {
-	assert.match(decisionsOf(), /Invoke-Nssm remove BalanzaService confirm[\s\S]+switch \(Read-ServiceCode\) \{\s+1060 \{ \}\s+1072 \{ Write-LifecycleLog[\s\S]+default \{ Stop-Lifecycle 23/);
+test('uninstall treats 1072 as removed and retries a stopped but still registered service until 1060 within a budget', () => {
+	const removed = decisionsOf().match(/function Confirm-Removed[\s\S]+?\n\}\n/)[0];
+	assert.match(removed, /\$RemovalAttempts[\s\S]+Wait-RemovalInterval[\s\S]+1060 \{ return \}\s+1072 \{ Write-LifecycleLog[\s\S]+0 \{ if \(\(Read-ServiceStatus\) -ne 'Stopped'\) \{ Stop-Lifecycle 23[\s\S]+default \{ Stop-Lifecycle 23[\s\S]+Stop-Lifecycle 23/);
 	assert.ok(readDoc().includes('1072'));
 });
 
-test('known risk: in-place hardening window is documented, with no post-hardening re-check or restore-on-21', () => {
-	const decisions = decisionsOf();
-	assert.doesNotMatch(decisions, /Get-FailureCode \$caught|\$caught = \$_/);
-	assert.match(decisions, /function Protect-AndVerify[\s\S]+Protect-Install \$Root \$ServiceSid\s+Assert-SafeTree \$Root \$ServiceSid/);
-	assert.ok(readDoc().includes('Riesgo conocido (pendiente)'));
+test('no in-place hardening window remains; the unsafe-tree messages and shipped config rules still hold', () => {
 	assert.doesNotMatch(readDoc(), /Riesgo residual|Segunda comprobación/);
 	assert.match(iss, /21: Result := [^\n]*enlace fisico \(hard link\)[^\n]*fsutil hardlink list/);
 	assert.ok(iss.includes('Excludes: "\\config.json"'));
+	assert.doesNotMatch(decisionsOf(), /Start-Sleep|Add-Type|DllImport|ConnectAsync|\[Balanza\./);
 });

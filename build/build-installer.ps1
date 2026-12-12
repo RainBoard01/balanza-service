@@ -45,7 +45,9 @@ New-Item -ItemType Directory -Path $appDir -Force | Out-Null
 Copy-Item -Recurse (Join-Path $ROOT_DIR "src") (Join-Path $appDir "src")
 Copy-Item -Recurse (Join-Path $ROOT_DIR "node_modules") (Join-Path $appDir "node_modules")
 Copy-Item (Join-Path $ROOT_DIR "package.json") (Join-Path $appDir "package.json")
-Copy-Item (Join-Path $ROOT_DIR "config.json") (Join-Path $appDir "config.json")
+# The default config never lives under staging\app: the installer copies it by name, only on a fresh install.
+Copy-Item (Join-Path $ROOT_DIR "config.json") (Join-Path $BUILD_DIR "config.default.json")
+if (Test-Path -LiteralPath (Join-Path $appDir "config.json")) { throw "staging\app\config.json must not exist" }
 
 # Crear carpeta de logs
 New-Item -ItemType Directory -Path (Join-Path $BUILD_DIR "logs") -Force | Out-Null

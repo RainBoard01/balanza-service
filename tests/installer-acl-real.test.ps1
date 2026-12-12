@@ -1,9 +1,9 @@
 # Windows PowerShell 5.1. Exercises the real ACL adapters and decisions on a fresh folder under
 # $env:TEMP only. It never targets an installation folder and never uses services or the registry.
-# Owner changes need elevation; without it that step prints SKIP and the rest still runs.
+# Creating folders owned by Administrators needs elevation; without it those tests print SKIP and the rest still runs.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath "$PSScriptRoot\..\build\service-lifecycle.ps1"
-foreach ($name in 'security adapters', 'lifecycle decisions') {
+foreach ($name in 'service adapters', 'security adapters', 'lifecycle decisions') {
     $block = [regex]::Match($source, "(?s)# Begin $name(.*?)# End $name").Groups[1].Value
     if (!$block) { throw "Missing block: $name" }
     . ([scriptblock]::Create($block))
@@ -12,11 +12,6 @@ function Write-LifecycleLog($Message) { }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $me = $identity.User.Value
-function Invoke-Icacls {
-    if (!$elevated -and ($args -contains '/setowner')) { Write-Output 'SKIP owner-to-Administrators (not elevated)'; return }
-    & "$env:SystemRoot\System32\icacls.exe" @args | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
-}
 function Assert-True($Condition, $Message) { if (!$Condition) { throw "FAIL: $Message" } }
 function Expect-Code($expected, [scriptblock]$Operation) {
     try { & $Operation; $actual = 0 } catch { $actual = Get-FailureCode $_ }
@@ -25,7 +20,7 @@ function Expect-Code($expected, [scriptblock]$Operation) {
 function Add-Rule($Path, $Sid, $Rights) {
     $item = Get-Item -LiteralPath $Path -Force
     $acl = $item.GetAccessControl()
-    $inherit = 'ContainerInherit, ObjectInherit'
+    $inherit = if ($item.PSIsContainer) { 'ContainerInherit, ObjectInherit' } else { 'None' }
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$Sid, $Rights, $inherit, 'None', 'Allow'))
     $item.SetAccessControl($acl)
 }
@@ -34,12 +29,20 @@ function Get-Snapshot($Path) {
         $item.FullName.Substring($Path.Length) + '|' + $item.GetAccessControl().GetSecurityDescriptorSddlForm('Access')
     }
 }
+# Removes the link name itself, never what it points to: a directory link (junction or symlink) with RemoveDirectory, a file link or hard link with DeleteFile.
+function Remove-Link($Path) {
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::Directory) { [IO.Directory]::Delete($Path) } else { [IO.File]::Delete($Path) }
+}
 function Get-Rules($Path) {
     (Get-Item -LiteralPath $Path -Force).GetAccessControl().GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
 }
 
 $work = Join-Path $env:TEMP ('balanza-acl-' + [guid]::NewGuid().ToString('N'))
 Assert-True ($work.StartsWith($env:TEMP, [StringComparison]::OrdinalIgnoreCase)) 'work folder outside TEMP'
+# The final path of the work folder (no 8.3 names): the helper compares it with what the handle resolves to.
+New-Item -ItemType Directory -Path $work | Out-Null
+$pinned = Open-PinnedDirectory $work $false
+try { $work = (Read-PinnedIdentity $pinned).Final } finally { $pinned.Dispose() }
 $app = "$work\install"
 $outside = "$work\outside"
 try {
@@ -85,41 +88,204 @@ try {
     Expect-Code 32 { Get-InstallRoot 'C:\' }
     Write-Output 'PASS hard link refused, outside file untouched, drive root refused'
 
-    # Backup, hardening, idempotence, service account on logs only.
-    $original = @(Get-Snapshot $app)
-    if ($elevated) { $backup = Backup-InstallAcl $app "$work\backup" }
-    else { $backup = "$work\acl.txt"; Invoke-Icacls $app /save $backup /T /C /L; Write-Output 'SKIP protected backup folder (not elevated)' }
-    Assert-True ((Get-Item -LiteralPath $backup).Length -gt 0) 'empty ACL backup'
-    Protect-Install $app ''
-    $rootAcl = (Get-Item -LiteralPath $app).GetAccessControl()
-    Assert-True $rootAcl.AreAccessRulesProtected 'root DACL not protected'
-    $sids = @(Get-Rules $app | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
-    Assert-True (($sids -join ',') -eq 'S-1-5-18,S-1-5-32-544,S-1-5-32-545') "unexpected root principals: $sids"
-    foreach ($item in Get-TreeItems $app | Where-Object { $_.FullName -ne $app }) {
-        Assert-True (!$item.GetAccessControl().AreAccessRulesProtected) "child not reset: $($item.FullName)"
-        Assert-True (!(Get-Rules $item.FullName | Where-Object { $_.IdentityReference.Value -in 'S-1-1-0', 'S-1-5-11' })) "broad ACE remains: $($item.FullName)"
+    # Fake service and SCM: the helper's decisions and handle adapters run for real on folders under $work.
+    $svc = @{ Code = 0; Status = 'Running'; Mode = 'Auto'; Starts = 0 }
+    function Read-ServiceCode { $svc.Code }
+    function Read-Registration($Key, $Name) { @{ ImagePath = "`"$script:station\nssm.exe`""; Application = "$script:station\node.exe"; AppDirectory = "$script:station\app"; ObjectName = '.\svc' }[$Name] }
+    function Resolve-ServiceSid($Account) { $me }
+    function Stop-RegisteredService { $svc.Status = 'Stopped' }
+    function Stop-ServiceForRollback { $svc.Status = 'Stopped' }
+    function Invoke-Nssm { if ($args[0] -eq 'start') { $svc.Status = 'Running'; $svc.Starts++ } }
+    function Disable-ServiceStart { $svc.Mode = 'Disabled' }
+    function Enable-ServiceStart { $svc.Mode = 'Auto' }
+    function Read-ServiceStartMode { $svc.Mode }
+    function Confirm-Running { Assert-True ($svc.Status -eq 'Running') 'service not running' }
+    function Read-ServiceStatus { $svc.Status }
+    function Wait-HealthInterval { }
+    function Wait-MoveRetry { }
+    function Read-ServiceHealth($Root) { [pscustomobject]@{ Status = 'Running'; Child = '1:1'; Listening = $null } }
+    function Throws([scriptblock]$Operation) { try { & $Operation } catch { return $true }; return $false }
+    function Run($Phase, $Path, $Backup = "$work\bk") {
+        try { Invoke-Lifecycle $Phase $Path $Backup } catch { Get-FailureCode $_ }
     }
-    if ($elevated) { Assert-SafeTree $app ''; Write-Output 'PASS tree verified with owner Administrators' }
-    else { Expect-Code 20 { Assert-SafeTree $app '' }; Write-Output 'SKIP owner verification (owner stays current user; allowlist rejects it)' }
-    $first = @(Get-Snapshot $app)
-    Protect-Install $app ''
-    Assert-True (($first -join "`n") -eq ((Get-Snapshot $app) -join "`n")) 'hardening is not idempotent'
-    Write-Output 'PASS protected DACL, children reset, idempotent'
+    function Use-Station($Path, $Code = 0) { $script:station = $Path; $svc.Code = $Code; $svc.Status = 'Running'; $svc.Mode = 'Auto'; $svc.Starts = 0 }
+    # The real station: Authenticated Users inherit Modify on the root.
+    function New-Station($Path, $Config = '{"server":{"port":1337}}') {
+        New-Item -ItemType Directory -Path "$Path\app\src", "$Path\app\node_modules", "$Path\logs" | Out-Null
+        Add-Rule $Path 'S-1-5-11' 'Modify'
+        foreach ($file in 'node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\src\a.js', 'app\node_modules\a.js', 'logs\service.log') { Set-Content -LiteralPath "$Path\$file" -Value 'old' }
+        Set-Content -LiteralPath "$Path\app\config.json" -Value $Config -Encoding ASCII
+        Use-Station $Path
+        $Path
+    }
+    function Get-Key($Path) { (Read-NodeIdentity $Path).Key }
+    function Get-Names($Path, $Pattern) { @(Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -Force -Directory | Where-Object { $_.FullName -like "$Path$Pattern" }) }
+    # Victim outside every tree, with a distinctive DACL: SDDL, SHA-256, length, attributes, link count and listing must not change.
+    Set-Content -LiteralPath "$outside\victim.txt" -Value 'victim'
+    Add-Rule "$outside\victim.txt" 'S-1-5-32-559' 'Read'
+    Add-Rule $outside 'S-1-5-32-559' 'Read'
+    $sections = if ($elevated) { 'All' } else { 'Access,Owner,Group' }
+    function Get-Victim {
+        $file = Get-Item -LiteralPath "$outside\victim.txt" -Force
+        @($file.GetAccessControl().GetSecurityDescriptorSddlForm($sections), (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash, $file.Length, [string]$file.Attributes,
+          [Balanza.NativeInstall]::LinkCount($file.FullName), (Get-Item -LiteralPath $outside -Force).GetAccessControl().GetSecurityDescriptorSddlForm($sections),
+          ((Get-ChildItem -LiteralPath $outside -Force | ForEach-Object Name) -join ',')) -join "`n"
+    }
 
-    Protect-Install $app $me
-    foreach ($logs in "$app\logs", "$app\app\logs") {
-        $mine = @(Get-Rules $logs | Where-Object { $_.IdentityReference.Value -eq $me })
-        Assert-True ($mine.Count -ge 1 -and (([int]$mine[0].FileSystemRights -band (-bnot 0x1301BF)) -eq 0)) "service account is not limited to Modify: $logs"
-    }
-    foreach ($other in $app, "$app\app", "$app\app\src") {
-        Assert-True (!(Get-Rules $other | Where-Object { $_.IdentityReference.Value -eq $me -and ([int]$_.FileSystemRights -band 0x500D0156) })) "service account writes outside logs: $other"
-    }
-    if ($elevated) { Assert-SafeTree $app $me }
-    Write-Output 'PASS service account has Modify on logs only'
+    # Cleanup removes the link names themselves (file symlink, hard link, junction); the victim and the target folder stay intact.
+    $victim = Get-Victim
+    New-Item -ItemType Directory -Path "$work\links" | Out-Null
+    cmd /c mklink /H "$work\links\hard.txt" "$outside\victim.txt" | Out-Null
+    cmd /c mklink /J "$work\links\jct" "$outside" | Out-Null
+    cmd /c mklink "$work\links\sym.txt" "$outside\victim.txt" | Out-Null
+    Assert-True (@(Get-ChildItem -LiteralPath "$work\links" -Force).Count -ge 2) 'links not created'
+    foreach ($link in @(Get-ChildItem -LiteralPath "$work\links" -Force)) { Remove-Link $link.FullName }
+    Assert-True (!@(Get-ChildItem -LiteralPath "$work\links" -Force).Count) 'link names remain after cleanup'
+    Assert-True ($victim -eq (Get-Victim)) 'link cleanup changed the victim or its folder'
+    Write-Output 'PASS link cleanup removes the names, never the targets'
 
-    Restore-InstallAcl $app $backup
-    Assert-True (($original -join "`n") -eq ((Get-Snapshot $app) -join "`n")) 'restore did not reproduce the original DACLs'
-    Write-Output 'PASS icacls save and restore round trip'
+    # T-04 config.json attacks: every one is refused on the same handle that reads it; the victim never reaches a new tree.
+    foreach ($attack in 'hard link', 'junction', 'too large', 'held for write') {
+        $s = New-Station "$work\cfg"
+        switch ($attack) {
+            'hard link' { Remove-Item -LiteralPath "$s\app\config.json"; cmd /c mklink /H "$s\app\config.json" "$outside\victim.txt" | Out-Null }
+            'junction' { Rename-Item -LiteralPath "$s\app" -NewName 'app-real'; New-Item -ItemType Directory "$outside\fake-app" -Force | Out-Null
+                Set-Content -LiteralPath "$outside\fake-app\config.json" -Value 'victim'; cmd /c mklink /J "$s\app" "$outside\fake-app" | Out-Null }
+            'too large' { [IO.File]::WriteAllBytes("$s\app\config.json", (New-Object byte[] 65537)) }
+            'held for write' { $writer = [IO.File]::Open("$s\app\config.json", 'Open', 'Write', 'ReadWrite') }
+        }
+        $outsideBefore = Get-Victim
+        Assert-True (Throws { Read-ConfigBytes $s }) "config.json accepted: $attack"
+        if ($elevated) {
+            $key = Get-Key $s
+            Assert-True ((Run 'Prepare' $s) -eq 37) "code 37 expected: $attack"
+            Assert-True ((Get-Key $s) -eq $key -and !(Get-Names $s '.old-*').Count -and $svc.Status -eq 'Running') "something moved: $attack"
+        }
+        Assert-True ($outsideBefore -eq (Get-Victim)) "victim changed: $attack"
+        if ($writer) { $writer.Dispose(); $writer = $null }
+        foreach ($link in @(Read-LinkedPaths $s | Where-Object { $_.StartsWith($s) -and $_ -ne $s })) { Remove-Link $link }
+        Remove-Item -LiteralPath $s -Recurse -Force
+    }
+    Write-Output 'PASS config.json hard link, junction in path, oversize and held-for-write refused'
+
+    # AG-04b health probe: host, port and config parsing, and a real loopback listener.
+    New-Item -ItemType Directory -Path "$work\health\app" | Out-Null
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $listener.Start(); $port = $listener.LocalEndpoint.Port
+    foreach ($case in @(@('"127.0.0.1"', $port, $port), @('"0.0.0.0"', $port, $port), @('""', $port, $port), @('"example.com"', $port, 0), @('"127.0.0.1"', 0, 0), @('"127.0.0.1"', 70000, 0), @('"127.0.0.1"', '"x"', 0))) {
+        Set-Content -LiteralPath "$work\health\app\config.json" -Value ('{"server":{"host":' + $case[0] + ',"port":' + $case[1] + '}}')
+        Assert-True ((Read-ServicePort "$work\health") -eq $case[2]) "port parsing: $case"
+    }
+    Set-Content -LiteralPath "$work\health\app\config.json" -Value ('{"server":{"port":' + $port + '}}')
+    Assert-True ((Read-ServicePort "$work\health") -eq $port) 'host omitted'
+    Set-Content -LiteralPath "$work\health\app\config.json" -Value 'not json'
+    Assert-True ((Read-ServicePort "$work\health") -eq 0 -and (Read-ServicePort "$work\missing") -eq 0) 'invalid or missing config'
+    Assert-True (Test-LoopbackPort $port) 'listening port not seen'
+    $listener.Stop()
+    Assert-True (!(Test-LoopbackPort $port)) 'closed port reported open'
+    Write-Output 'PASS health probe port parsing and loopback connection'
+
+    if (!$elevated) { Write-Output 'SKIP migration, marker and strict-create tests (not elevated: owner Administrators cannot be set)' }
+    else {
+        # T-01 legacy tree with a hard link, a junction and a symlink: the migration succeeds and the new tree is exactly the manifest.
+        $s = New-Station "$work\t01"
+        cmd /c mklink /H "$s\app\src\hard.txt" "$outside\victim.txt" | Out-Null
+        cmd /c mklink /J "$s\app\jct" "$outside" | Out-Null
+        cmd /c mklink "$s\app\sym.txt" "$outside\victim.txt" | Out-Null
+        $victim = Get-Victim; $key = Get-Key $s
+        Assert-True ((Run 'Prepare' $s) -eq 11) 'migration code 11'
+        Assert-True (((Get-ChildItem -LiteralPath $s -Recurse -Force | ForEach-Object { $_.FullName.Substring($s.Length + 1) } | Sort-Object) -join ',') -eq 'app,app\config.json,app\logs,logs') 'new tree is not the manifest'
+        Assert-True (!@(Read-LinkedPaths $s).Count -and !@(Read-HardLinkedPaths $s).Count) 'new tree has links'
+        Assert-SafeTree $s $me
+        Assert-True ($victim -eq (Get-Victim)) 'victim changed by the migration'
+        $old = @(Get-Names $s '.old-*'); Assert-True ($old.Count -eq 1 -and (Test-Path -LiteralPath "$($old[0].FullName)\app\src\hard.txt") -and $key -eq (Get-Key $old[0].FullName)) 'old tree not kept'
+        Assert-True ((Get-Content -Raw -LiteralPath "$s\app\config.json") -eq (Get-Content -Raw -LiteralPath "$($old[0].FullName)\app\config.json") -and $svc.Status -eq 'Stopped') 'config copy or service state'
+        Assert-True (Test-MarkerMatch $s "$work\bk") 'marker not written'
+        $mine = @(Get-Rules "$s\logs" | Where-Object { $_.IdentityReference.Value -eq $me })
+        Assert-True ($mine.Count -ge 1 -and (([int]$mine[0].FileSystemRights -band (-bnot 0x1301BF)) -eq 0)) 'service account is not limited to Modify on logs'
+        Write-Output 'PASS migration of a tree with hard link, junction and symlink; victim and manifest checked'
+
+        # T-06 marker match: an in-place upgrade writes no security descriptor, renames nothing and keeps the root FileId.
+        foreach ($file in 'node.exe', 'nssm.exe', 'service-lifecycle.ps1') { Set-Content -LiteralPath "$s\$file" -Value 'new' }
+        foreach ($dir in "$s\app\src", "$s\app\node_modules") { New-Item -ItemType Directory -Path $dir | Out-Null; Set-Content -LiteralPath "$dir\a.js" -Value 'new' }
+        Assert-True ((Run 'Upgrade' $s) -eq 0) 'upgrade commits the migration'
+        $snapshot = (Get-Snapshot $s) -join "`n"; $key = Get-Key $s; $siblings = @(Get-ChildItem -LiteralPath $work -Directory).Count
+        Use-Station $s
+        Assert-True ((Run 'Prepare' $s) -eq 0) 'fast path code 0'
+        Assert-True ($snapshot -eq ((Get-Snapshot $s) -join "`n") -and $key -eq (Get-Key $s) -and $siblings -eq @(Get-ChildItem -LiteralPath $work -Directory).Count) 'fast path changed security or the folder'
+        Assert-True (Test-Path -LiteralPath "$work\bk\files\READY") 'binary backup missing'
+        Write-Output 'PASS marker fast path: no security write, no rename, same FileId'
+
+        # T-07 no marker, planted DLL under a safe ACL: it still migrates and the DLL stays in .old.
+        $s = "$work\t07"; New-ProtectedRoot $s; New-Item -ItemType Directory -Path "$s\app" | Out-Null
+        Set-Content -LiteralPath "$s\app\config.json" -Value '{}'; Set-Content -LiteralPath "$s\app\evil.dll" -Value 'planted'
+        Use-Station $s; Assert-True ((Run 'Prepare' $s) -eq 11) 'unmarked safe tree must migrate'
+        Assert-True (!(Test-Path -LiteralPath "$s\app\evil.dll") -and (Test-Path -LiteralPath "$((Get-Names $s '.old-*')[0].FullName)\app\evil.dll")) 'planted DLL in the new tree'
+        Write-Output 'PASS unmarked tree migrates, planted DLL left in .old'
+
+        # T-05 a program holding the root as working directory blocks the rename: nothing moves, the service keeps running.
+        $s = New-Station "$work\t05"; $key = Get-Key $s
+        $holder = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/k cd /d `"$s`"" -WindowStyle Hidden -PassThru
+        try { Start-Sleep -Milliseconds 800; $busy = Run 'Prepare' $s } finally { Stop-Process -Id $holder.Id -Force }
+        Assert-True ($busy -eq 35) "busy root code: $busy"
+        Assert-True ((Get-Key $s) -eq $key -and !(Get-Names $s '.old-*').Count -and $svc.Status -eq 'Running') 'busy root moved or service stopped'
+        Write-Output 'PASS working-directory handle blocks the migration with code 35'
+
+        # T-03 the root name is taken between rename and create: squat code, squatter untouched, old tree back.
+        $s = New-Station "$work\t03"; $key = Get-Key $s; $bk3 = "$work\bk03"
+        $real = ${function:New-ProtectedRoot}
+        function New-ProtectedRoot($Root) { New-Item -ItemType Directory -Path $Root | Out-Null; Set-Content -LiteralPath "$Root\squat.txt" -Value 'squatter'; & $real $Root }
+        try { $squat = Run 'Prepare' $s $bk3 } finally { ${function:New-ProtectedRoot} = $real }
+        $moved = @(Get-Names $s '.new-*')
+        Assert-True ($squat -eq 36) "squat code: $squat"
+        Assert-True ((Get-Key $s) -eq $key -and $moved.Count -eq 1 -and (Get-Content -LiteralPath "$($moved[0].FullName)\squat.txt") -eq 'squatter' -and $svc.Status -eq 'Running') 'old tree not restored or squatter touched'
+        Assert-True (!(Test-Path -LiteralPath "$bk3\intent.txt") -and !(Test-Path -LiteralPath "$bk3\marker.txt")) 'records left after recovery'
+        Write-Output 'PASS squatted root name: code 36, squatter intact, old tree restored'
+
+        # B1 the squatter keeps a handle on the recreated name: the undo cannot move it, so the service is disabled and never started;
+        # once the handle is gone the next Prepare restores the old tree, re-enables the service and migrates again.
+        $s = New-Station "$work\t03b"; $key = Get-Key $s; $bk3 = "$work\bk03b"
+        function New-ProtectedRoot($Root) {
+            New-Item -ItemType Directory -Path $Root | Out-Null
+            $script:holder = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/k cd /d `"$Root`"" -WindowStyle Hidden -PassThru
+            Start-Sleep -Milliseconds 800; & $real $Root
+        }
+        try { $held = Run 'Prepare' $s $bk3 } finally { ${function:New-ProtectedRoot} = $real }
+        Assert-True ($held -eq 30 -and $svc.Mode -eq 'Disabled' -and $svc.Starts -eq 0 -and (Test-Path -LiteralPath "$bk3\intent.txt")) "held squatter: $held $($svc.Mode) $($svc.Starts)"
+        Stop-Process -Id $holder.Id -Force; $holder.WaitForExit()
+        Assert-True ((Run 'Prepare' $s $bk3) -eq 11 -and $svc.Mode -eq 'Auto' -and @(Get-Names $s '.new-*').Count -eq 1) 'recovery after the handle is gone'
+        Write-Output 'PASS squatter handle: service disabled and never started, recovered and re-enabled afterwards'
+
+        # T-09 a crash after the rename, and after the create, is recovered from the intent record by Rollback and by the next Prepare.
+        $bk9 = "$work\bk09"; Open-BackupDir $bk9
+        foreach ($crash in 'rename', 'create') {
+            $s = New-Station "$work\t09$crash"; $key = Get-Key $s; $guid = [guid]::NewGuid().ToString('N')
+            Write-Intent $bk9 $s $guid $key 'pending'
+            $handle = Open-PinnedDirectory $s
+            try { Assert-True ((Move-Pinned $handle "$s.old-$guid") -eq 0) 'setup rename' } finally { $handle.Dispose() }
+            if ($crash -eq 'create') { New-ProtectedRoot $s; New-ProtectedTree $s $me; Write-RootMarker $s $bk9 }
+            Assert-True ((Run 'Rollback' $s $bk9) -eq 0 -and (Get-Key $s) -eq $key -and $svc.Status -eq 'Running') "rollback after $crash"
+            Assert-True (!(Test-Path -LiteralPath "$bk9\intent.txt") -and !(Test-Path -LiteralPath "$bk9\marker.txt")) "records left after $crash"
+            # The same crash state, recovered by the next Prepare, which then migrates again.
+            Write-Intent $bk9 $s $guid $key 'pending'
+            $handle = Open-PinnedDirectory $s; try { Move-Pinned $handle "$s.old-$guid" | Out-Null } finally { $handle.Dispose() }
+            Assert-True ((Run 'Prepare' $s $bk9) -eq 11 -and (Get-Key $s) -ne $key -and (Test-Path -LiteralPath "$s\app\config.json")) "prepare after $crash"
+        }
+        Write-Output 'PASS crash after rename and after create recovered by Rollback and by Prepare'
+
+        # T-12 an existing root or backup folder is never adopted by a strict create; an unsafe backup folder is not touched.
+        $e = New-Item -ItemType Directory -Path "$work\t12"; $before = Get-Descriptor $e.FullName
+        Assert-True ((Throws { New-ProtectedRoot $e.FullName }) -and (Throws { New-ProtectedDirectory $e.FullName $BackupSddl }) -and $before -eq (Get-Descriptor $e.FullName)) 'strict create adopted an existing folder'
+        $unsafe = New-Item -ItemType Directory -Path "$work\bk-unsafe"; Add-Rule $unsafe.FullName 'S-1-5-11' 'Modify'; $before = Get-Descriptor $unsafe.FullName
+        Expect-Code 20 { Open-BackupDir $unsafe.FullName }
+        Assert-True ($before -eq (Get-Descriptor $unsafe.FullName)) 'unsafe backup folder was modified'
+        # Fresh install over an existing empty folder: deleted non-recursively by handle and created again; a non-empty one fails.
+        $s = "$work\t12e"; New-Item -ItemType Directory -Path $s | Out-Null; $key = Get-Key $s; Use-Station $s 1060
+        Assert-True ((Run 'Prepare' $s "$work\bk12") -eq 10 -and (Get-Key $s) -ne $key -and (Test-MarkerMatch $s "$work\bk12")) 'empty folder not recreated strictly'
+        Assert-SafeTree $s ''
+        Set-Content -LiteralPath "$s\keep.txt" -Value 'x'; Use-Station $s 1060; Expect-Code 28 { Invoke-Lifecycle 'Prepare' "$s" "$work\bk12" }
+        Assert-True (Test-Path -LiteralPath "$s\keep.txt") 'non-empty folder touched'
+        Write-Output 'PASS strict create never adopts; empty folder recreated, non-empty refused'
+    }
 
     # Binary backup and rollback: everything the installer replaces comes back, stale files vanish.
     function Set-Parts($Text) {
@@ -181,7 +347,7 @@ try {
 }
 finally {
     foreach ($link in @(Read-LinkedPaths $work | Where-Object { $_.StartsWith($work) -and $_ -ne $work })) {
-        try { [IO.Directory]::Delete($link) } catch { Write-Warning "Could not remove link $link" }
+        try { Remove-Link $link } catch { Write-Warning "Could not remove link $link" }
     }
     try {
         & "$env:SystemRoot\System32\icacls.exe" $work /grant "*${me}:(OI)(CI)F" /T /C /L /Q | Out-Null

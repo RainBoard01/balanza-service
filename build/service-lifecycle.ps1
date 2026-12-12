@@ -2,13 +2,18 @@ param([ValidateSet('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback')
       [string]$LogPath = '', [string]$BackupDir = (Join-Path $env:ProgramData 'BalanzaService-backup'))
 $ErrorActionPreference = 'Stop'
 
-# Exit codes: 0 ok, 10 fresh install, 20 unsafe ACL, 21 link, 22 registration, 23 state,
-# 24 timeout, 25 hardening failed (restored), 26 hardening and restore failed,
-# 27 ACL or binary backup failed (nothing changed), 28 non-empty folder without service,
+# Exit codes: 0 prepared in place (marker fast path), 10 fresh install, 11 prepared by migration (new root),
+# 20 unsafe ACL, 21 link or root that does not resolve to itself, 22 registration, 23 state, 24 timeout,
+# 25 protected folder could not be created (creation is strict: an existing folder is never adopted),
+# 27 backup folder or binary backup failed (nothing changed), 28 non-empty folder without service,
 # 29 upgrade failed and the previous version was restored and started, 30 rollback failed,
 # 31 uninstall helper hash mismatch (raised by installer.iss), 32 install root is a drive, share or
-# system folder, 33 Prepare could not stop the service and it was resumed (files untouched, ACL stays
-# hardened), 34 same, but the service could not be confirmed Running, 1 other.
+# system folder, 33 Prepare could not stop the service and it was resumed (nothing moved), 34 same, but the
+# service could not be confirmed Running, 35 folder in use, cannot be moved (nothing changed, service running),
+# 36 the folder name was taken during the migration (previous installation restored and started),
+# 37 config.json missing or unsafe (nothing changed), 38 migration failed after the move (previous restored
+# and started), 1 other. 26 is retired.
+# Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
     return $LASTEXITCODE
@@ -45,6 +50,8 @@ function Read-ServiceStatus {
     try { return [string]$service.Status } finally { $service.Dispose() }
 }
 function Wait-HealthInterval { Start-Sleep -Seconds 1 }
+function Wait-RemovalInterval { Start-Sleep -Seconds 1 }
+function Wait-MoveRetry { Start-Sleep -Milliseconds 500 }
 # One health sample. Child identifies the node.exe NSSM supervises (PID and creation time), so a crash
 # loop shows as a change even though the service stays Running. Listening is $null when config.json has
 # no usable server.port bound to loopback or to all addresses.
@@ -57,18 +64,26 @@ function Read-ServiceHealth($Root) {
         $child = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($supervisor.ProcessId) AND Name='node.exe'") | Select-Object -First 1
         if ($child) { $health.Child = "$($child.ProcessId):$($child.CreationDate.Ticks)" }
     }
-    $port = 0
+    $port = Read-ServicePort $Root
+    if ($port) { $health.Listening = Test-LoopbackPort $port }
+    return $health
+}
+# 0 when app\config.json has no usable server.port, or binds a host other than loopback or all addresses.
+function Read-ServicePort($Root) {
     try {
         $config = Get-Content -Raw -LiteralPath "$Root\app\config.json" | ConvertFrom-Json
-        if ([string]$config.server.host -in '', '127.0.0.1', '0.0.0.0') { $port = [int]$config.server.port }
+        if ([string]$config.server.host -in '', '127.0.0.1', '0.0.0.0') {
+            $port = [int]$config.server.port
+            if ($port -ge 1 -and $port -le 65535) { return $port }
+        }
     } catch { }
-    if ($port -ge 1 -and $port -le 65535) {
-        $client = [Net.Sockets.TcpClient]::new()
-        try { $health.Listening = $client.ConnectAsync('127.0.0.1', $port).Wait(1000) -and $client.Connected }
-        catch { $health.Listening = $false }
-        finally { $client.Dispose() }
-    }
-    return $health
+    return 0
+}
+function Test-LoopbackPort($Port) {
+    $client = [Net.Sockets.TcpClient]::new()
+    try { return ($client.ConnectAsync('127.0.0.1', $Port).Wait(1000) -and $client.Connected) }
+    catch { return $false }
+    finally { $client.Dispose() }
 }
 # A failed start can leave any status, so stop whatever is there and wait for Stopped.
 function Stop-ServiceForRollback {
@@ -76,14 +91,238 @@ function Stop-ServiceForRollback {
     try { if ($service.Status -ne 'Stopped') { try { $service.Stop() } catch { } } } finally { $service.Dispose() }
     Wait-Service 'Stopped'
 }
+# The SCM is changed with sc.exe, never with the nssm.exe found under the install folder (it may not be ours).
+function Disable-ServiceStart {
+    & "$env:SystemRoot\System32\sc.exe" config BalanzaService start= disabled | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'sc config failed' }
+}
+function Enable-ServiceStart {
+    & "$env:SystemRoot\System32\sc.exe" config BalanzaService start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'sc config failed' }
+}
+function Read-ServiceStartMode { [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='BalanzaService'").StartMode }
+# End service adapters
 
 # Begin security adapters
 $InstallParts = 'node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\src', 'app\node_modules'
 # Not shipped by the baseline installer (45d5700): skipped when absent; the others must exist.
 $OptionalParts = 'service-lifecycle.ps1'
-function Invoke-Icacls {
-    & "$env:SystemRoot\System32\icacls.exe" @args | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
+# Handle based operations. Every path is opened with FILE_FLAG_OPEN_REPARSE_POINT so a link is identified, never followed.
+function Initialize-Native {
+    if (!('Balanza.NativeInstall' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace Balanza {
+    public sealed class FileIdentity {
+        public uint Attributes; public uint Volume; public ulong FileId; public uint Links; public ulong Size;
+    }
+    public static class NativeInstall {
+        [StructLayout(LayoutKind.Sequential)] struct FILETIME { public uint Low; public uint High; }
+        [StructLayout(LayoutKind.Sequential)] struct INFO {
+            public uint Attributes; public FILETIME Created; public FILETIME Accessed; public FILETIME Written;
+            public uint Volume; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int Length; public IntPtr Descriptor; public int Inherit; }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out INFO info);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateDirectoryW(string path, IntPtr attributes);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr memory);
+        // OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT; flags may add FILE_FLAG_BACKUP_SEMANTICS (directories).
+        static SafeFileHandle Open(string path, uint access, uint share, uint flags) {
+            SafeFileHandle handle = CreateFileW(@"\\?\" + path, access, share, IntPtr.Zero, 3, flags | 0x00200000, IntPtr.Zero);
+            if (handle.IsInvalid) { int code = Marshal.GetLastWin32Error(); handle.Dispose(); throw new IOException("open failed " + code); }
+            return handle;
+        }
+        // Directory handle, share all. forRename adds DELETE, which a handle held by another program without
+        // FILE_SHARE_DELETE (for example a working directory) refuses: the open itself fails then.
+        public static SafeFileHandle OpenDirectory(string path, bool forRename) {
+            return Open(path, forRename ? 0x10080u : 0x80u, 7, 0x02000000);
+        }
+        public static FileIdentity Identify(SafeFileHandle handle) {
+            INFO info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new IOException("info failed " + Marshal.GetLastWin32Error());
+            FileIdentity id = new FileIdentity();
+            id.Attributes = info.Attributes; id.Volume = info.Volume; id.Links = info.Links;
+            id.FileId = ((ulong)info.IndexHigh << 32) | info.IndexLow;
+            id.Size = ((ulong)info.SizeHigh << 32) | info.SizeLow;
+            return id;
+        }
+        public static string FinalPath(SafeFileHandle handle) {
+            StringBuilder text = new StringBuilder(512);
+            uint length = GetFinalPathNameByHandleW(handle, text, (uint)text.Capacity, 0);
+            if (length > text.Capacity) {
+                text = new StringBuilder((int)length + 1);
+                length = GetFinalPathNameByHandleW(handle, text, (uint)text.Capacity, 0);
+            }
+            if (length == 0 || length >= text.Capacity) throw new IOException("path failed " + Marshal.GetLastWin32Error());
+            return text.ToString();
+        }
+        public static uint LinkCount(string path) {
+            using (SafeFileHandle handle = OpenDirectory(path, false)) { return Identify(handle).Links; }
+        }
+        // Rename by handle inside its own parent; ReplaceIfExists stays FALSE. Returns the Win32 error, 0 on success.
+        // A DOS path first; an NT path (\??\) when the system rejects that form as a name.
+        public static int Rename(SafeFileHandle handle, string newPath) {
+            int result = RenameTo(handle, newPath);
+            if (result == 123 || result == 87 || result == 161) result = RenameTo(handle, @"\??\" + newPath);
+            return result;
+        }
+        static int RenameTo(SafeFileHandle handle, string newPath) {
+            int rootOffset = IntPtr.Size == 8 ? 8 : 4;
+            int lengthOffset = rootOffset + IntPtr.Size;
+            int nameOffset = lengthOffset + 4;
+            byte[] name = Encoding.Unicode.GetBytes(newPath);
+            int size = nameOffset + name.Length + 2;
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try {
+                for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);
+                Marshal.WriteInt32(buffer, lengthOffset, name.Length);
+                Marshal.Copy(name, 0, IntPtr.Add(buffer, nameOffset), name.Length);
+                if (!SetFileInformationByHandle(handle, 3, buffer, (uint)size)) return Marshal.GetLastWin32Error();
+                return 0;
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+        // Deletes the directory when the handle closes; fails while it has children.
+        public static int MarkDelete(SafeFileHandle handle) {
+            IntPtr buffer = Marshal.AllocHGlobal(4);
+            try {
+                Marshal.WriteInt32(buffer, 1);
+                if (!SetFileInformationByHandle(handle, 4, buffer, 1)) return Marshal.GetLastWin32Error();
+                return 0;
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+        // CreateDirectoryW with the descriptor: never adopts, 183 (ERROR_ALREADY_EXISTS) when the name is taken.
+        public static int CreateDirectory(string path, string sddl) {
+            IntPtr descriptor = IntPtr.Zero;
+            IntPtr attributes = IntPtr.Zero;
+            try {
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero)) return Marshal.GetLastWin32Error();
+                SECURITY_ATTRIBUTES security = new SECURITY_ATTRIBUTES();
+                security.Length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+                security.Descriptor = descriptor;
+                attributes = Marshal.AllocHGlobal(security.Length);
+                Marshal.StructureToPtr(security, attributes, false);
+                if (!CreateDirectoryW(path, attributes)) return Marshal.GetLastWin32Error();
+                return 0;
+            } finally {
+                if (attributes != IntPtr.Zero) Marshal.FreeHGlobal(attributes);
+                if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+            }
+        }
+        // One handle, share read only (a writer already holding the file makes the open fail): regular file,
+        // not a link, a single name, within the limit, and the path resolves to itself.
+        public static byte[] ReadSmallFile(string path, string expectedFinal, int limit) {
+            using (SafeFileHandle handle = Open(path, 0x80000000u, 1, 0)) {
+                FileIdentity id = Identify(handle);
+                if ((id.Attributes & 0x410) != 0) throw new IOException("not a regular file");
+                if (id.Links != 1) throw new IOException("link count " + id.Links);
+                if (id.Size > (ulong)limit) throw new IOException("file too large");
+                if (!string.Equals(FinalPath(handle), expectedFinal, StringComparison.OrdinalIgnoreCase)) throw new IOException("path differs");
+                byte[] data = new byte[(int)id.Size];
+                using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false)) {
+                    int read = 0;
+                    while (read < data.Length) {
+                        int count = stream.Read(data, read, data.Length - read);
+                        if (count == 0) break;
+                        read += count;
+                    }
+                    if (read != data.Length) throw new IOException("short read");
+                }
+                return data;
+            }
+        }
+    }
+}
+'@
+    }
+}
+function Open-PinnedDirectory($Path, $ForRename = $true) {
+    Initialize-Native
+    [Balanza.NativeInstall]::OpenDirectory($Path, $ForRename)
+}
+function Read-PinnedIdentity($Handle) {
+    $id = [Balanza.NativeInstall]::Identify($Handle)
+    [pscustomobject]@{
+        Key = "$($id.Volume)|$($id.FileId)"
+        Reparse = [bool]($id.Attributes -band 0x400)
+        Final = [Balanza.NativeInstall]::FinalPath($Handle) -replace '^\\\\\?\\', ''
+    }
+}
+# Key (volume and FileId), reparse flag and final path of what the name is now; $null when nothing is there.
+function Read-NodeIdentity($Path) {
+    try { $handle = Open-PinnedDirectory $Path $false }
+    catch { if ($_.Exception.Message -match 'open failed (2|3)\b') { return $null }; throw }
+    try { return Read-PinnedIdentity $handle } finally { $handle.Dispose() }
+}
+function Move-Pinned($Handle, $To) { [Balanza.NativeInstall]::Rename($Handle, $To) }
+# Renames $From (a folder or the link itself, never its target) to $To in the same parent. -1: not the expected identity.
+function Move-Directory($From, $To, $ExpectedKey) {
+    $handle = Open-PinnedDirectory $From
+    try {
+        if ($ExpectedKey -and (Read-PinnedIdentity $handle).Key -ne $ExpectedKey) { return -1 }
+        return Move-Pinned $handle $To
+    } finally { $handle.Dispose() }
+}
+# Non-recursive: fails when the folder has children.
+function Remove-EmptyRoot($Root) {
+    $handle = Open-PinnedDirectory $Root
+    try {
+        $id = Read-PinnedIdentity $handle
+        if ($id.Reparse -or $id.Final -ine $Root) { throw "not the expected folder $Root" }
+        $result = [Balanza.NativeInstall]::MarkDelete($handle)
+        if ($result) { throw "delete failed $result" }
+    } finally { $handle.Dispose() }
+}
+# Strict creation: fails with 'create failed 183' when the name exists.
+function New-ProtectedDirectory($Path, $Sddl) {
+    Initialize-Native
+    $result = [Balanza.NativeInstall]::CreateDirectory($Path, $Sddl)
+    if ($result) { throw "create failed $result" }
+}
+function New-ProtectedRoot($Root) {
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $Root)) | Out-Null
+    New-ProtectedDirectory $Root ('O:BA' + $RootSddl)
+}
+# app, logs and app\logs inherit the root ACL; the service account gets Modify on the logs in the same create.
+function New-ProtectedTree($Root, $ServiceSid) {
+    $logs = 'O:BA'
+    if ($ServiceSid -and $ServiceSid -notin $TrustedSids) { $logs = "O:BAD:(A;OICI;0x1301bf;;;$ServiceSid)" }
+    New-ProtectedDirectory "$Root\app" 'O:BA'
+    New-ProtectedDirectory "$Root\logs" $logs
+    New-ProtectedDirectory "$Root\app\logs" $logs
+}
+function Read-ConfigBytes($Root) {
+    Initialize-Native
+    [Balanza.NativeInstall]::ReadSmallFile("$Root\app\config.json", "\\?\$Root\app\config.json", 65536)
+}
+function Write-NewFile($Path, [byte[]]$Bytes) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($Bytes, 0, $Bytes.Length) } finally { $stream.Dispose() }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -ne [Convert]::ToBase64String($Bytes)) { throw 'read back differs' }
+}
+# Intent and marker records live in the protected backup folder.
+function Read-StateFile($Dir, $Name) {
+    $path = Join-Path $Dir $Name
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Content -LiteralPath $path }
+}
+function Write-StateFile($Dir, $Name, $Lines) { Set-Content -LiteralPath (Join-Path $Dir $Name) -Value $Lines -Encoding UTF8 }
+function Remove-StateFile($Dir, $Name) {
+    $path = Join-Path $Dir $Name
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 # Every entry below Root, never descending into a link (links are reported, not followed).
 # 'C:' is the current directory of that drive, not the drive root: never accept it as an install root.
@@ -121,40 +360,10 @@ function Read-LinkedPaths($Root) {
 }
 # Hard links are not reparse points: a link inside the tree can point at a file outside it.
 function Read-HardLinkedPaths($Root) {
-    if (!('Balanza.NativeLinks' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-namespace Balanza {
-    public static class NativeLinks {
-        [StructLayout(LayoutKind.Sequential)] struct FILETIME { public uint Low; public uint High; }
-        [StructLayout(LayoutKind.Sequential)] struct INFO {
-            public uint Attributes; public FILETIME Created; public FILETIME Accessed; public FILETIME Written;
-            public uint Volume; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow;
-        }
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out INFO info);
-        // Attribute-only access, never follows a link: FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING,
-        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-        public static uint Count(string path) {
-            using (SafeFileHandle handle = CreateFileW(@"\\?\" + path, 0x80, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero)) {
-                if (handle.IsInvalid) throw new IOException("open failed " + Marshal.GetLastWin32Error());
-                INFO info;
-                if (!GetFileInformationByHandle(handle, out info)) throw new IOException("info failed " + Marshal.GetLastWin32Error());
-                return info.Links;
-            }
-        }
-    }
-}
-'@
-    }
+    Initialize-Native
     foreach ($item in Get-TreeItems $Root) {
         if (($item -is [IO.FileInfo]) -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            [Balanza.NativeLinks]::Count($item.FullName) -gt 1) { $item.FullName }
+            [Balanza.NativeInstall]::LinkCount($item.FullName) -gt 1) { $item.FullName }
     }
 }
 function Get-SecurityEntry($Item, $Root) {
@@ -183,20 +392,19 @@ function Read-RootState($Root) {
     if (@(Get-ChildItem -LiteralPath $Root -Force).Count) { return 'NonEmpty' }
     return 'Empty'
 }
-# Creates a directory already protected: no window with inherited broad access.
-function New-ProtectedDirectory($Path, $Sddl) {
-    $security = [Security.AccessControl.DirectorySecurity]::new()
-    $security.SetSecurityDescriptorSddlForm($Sddl)
-    [IO.Directory]::CreateDirectory($Path, $security) | Out-Null
+# Recursive walkers for trees that passed the marker check: a link is refused, never descended into.
+function Copy-TreeNoLinks($From, $To) {
+    $item = Get-Item -LiteralPath $From -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "link $From" }
+    if ($item -is [IO.FileInfo]) { [IO.File]::Copy($From, $To, $true); return }
+    [IO.Directory]::CreateDirectory($To) | Out-Null
+    foreach ($child in $item.EnumerateFileSystemInfos()) { Copy-TreeNoLinks $child.FullName (Join-Path $To $child.Name) }
 }
-function New-ProtectedRoot($Root) { New-ProtectedDirectory $Root ('O:BA' + $RootSddl) }
-function Backup-InstallAcl($Root, $Dir) {
-    if (!(Test-Path -LiteralPath $Dir)) { New-ProtectedDirectory $Dir 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' }
-    Assert-NoLinks $Dir
-    Assert-SafeTree $Dir ''
-    $file = Join-Path $Dir ('acl-' + [guid]::NewGuid().ToString('N') + '.txt')
-    Invoke-Icacls $Root /save $file /T /C /L
-    return $file
+function Remove-TreeNoLinks($Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "link $Path" }
+    if ($item -is [IO.DirectoryInfo]) { foreach ($child in @($item.EnumerateFileSystemInfos())) { Remove-TreeNoLinks $child.FullName } }
+    Remove-Item -LiteralPath $Path -Force
 }
 # Latest generation only, inside the protected backup folder; READY marks a complete copy.
 # The new copy is built in files.new and replaces files only through Publish-InstallBackup, so a
@@ -212,14 +420,14 @@ function Backup-InstallFiles($Root, $Dir) {
     foreach ($part in $InstallParts) {
         if (!(Test-Path -LiteralPath "$Root\$part") -and $part -notin $OptionalParts) { throw "Missing $part" }
     }
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    if (Test-Path -LiteralPath $stage) { Remove-TreeNoLinks $stage }
     New-Item -ItemType Directory -Path $stage | Out-Null
     $done = @()
     foreach ($part in $InstallParts) {
         if (!(Test-Path -LiteralPath "$Root\$part") -and $part -in $OptionalParts) { continue }
         $to = Join-Path $stage $part
         New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
-        Copy-Item -LiteralPath "$Root\$part" -Destination $to -Recurse -Force
+        Copy-TreeNoLinks "$Root\$part" $to
         $done += $part
     }
     # READY lists the parts that were backed up.
@@ -233,11 +441,11 @@ function Backup-InstallFiles($Root, $Dir) {
 function Publish-InstallBackup($Dir) {
     $target = Join-Path $Dir 'files'
     $old = Join-Path $Dir 'files.old'
-    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+    if (Test-Path -LiteralPath $old) { Remove-TreeNoLinks $old }
     if (Test-Path -LiteralPath $target) { Rename-Item -LiteralPath $target -NewName 'files.old' }
     try { Rename-Item -LiteralPath "$Dir\files.new" -NewName 'files' }
     catch { if (Test-Path -LiteralPath $old) { Rename-Item -LiteralPath $old -NewName 'files' }; throw }
-    try { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force } } catch { }
+    try { if (Test-Path -LiteralPath $old) { Remove-TreeNoLinks $old } } catch { }
 }
 function Restore-InstallFiles($Root, $Dir) {
     $source = Join-Path $Dir 'files'
@@ -247,28 +455,11 @@ function Restore-InstallFiles($Root, $Dir) {
         if ($part -notin $done -and $part -notin $OptionalParts) { throw 'Incomplete binary backup' }
     }
     foreach ($part in 'app\src', 'app\node_modules') {
-        if (Test-Path -LiteralPath "$Root\$part") { Remove-Item -LiteralPath "$Root\$part" -Recurse -Force }
+        if (Test-Path -LiteralPath "$Root\$part") { Remove-TreeNoLinks "$Root\$part" }
     }
     foreach ($part in $InstallParts) {
-        if ($part -in $done) { Copy-Item -LiteralPath "$source\$part" -Destination "$Root\$part" -Recurse -Force }
-        elseif (Test-Path -LiteralPath "$Root\$part") { Remove-Item -LiteralPath "$Root\$part" -Force }   # added by the upgrade
-    }
-}
-function Restore-InstallAcl($Root, $File) {
-    Invoke-Icacls (Split-Path -Parent $Root) /restore $File /C /L /Q
-}
-function Protect-Install($Root, $ServiceSid) {
-    Invoke-Icacls $Root /setowner "*$AdminSid" /T /C /L
-    $security = [Security.AccessControl.DirectorySecurity]::new()
-    $security.SetSecurityDescriptorSddlForm($RootSddl, 'Access')
-    [IO.DirectoryInfo]::new($Root).SetAccessControl($security)
-    if (@(Get-ChildItem -LiteralPath $Root -Force).Count) { Invoke-Icacls "$Root\*" /reset /T /C /L }
-    if ($ServiceSid -and $ServiceSid -notin $TrustedSids) {
-        foreach ($logs in "$Root\logs", "$Root\app\logs") {
-            if (Test-Path -LiteralPath $logs -PathType Container) {
-                Invoke-Icacls $logs /grant "*${ServiceSid}:(OI)(CI)M" /C /L
-            }
-        }
+        if ($part -in $done) { Copy-TreeNoLinks "$source\$part" "$Root\$part" }
+        elseif (Test-Path -LiteralPath "$Root\$part") { Remove-TreeNoLinks "$Root\$part" }   # added by the upgrade
     }
 }
 # End security adapters
@@ -280,9 +471,13 @@ $TrustedSids = @('S-1-5-18', $AdminSid, 'S-1-5-80-956008885-3418522649-183103804
 # Same allowlist as src/agent/profile-store.ps1: SYSTEM, Administrators and TrustedInstaller write;
 # everyone else reads. Applied to the root and inherited by the tree.
 $RootSddl = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+$BackupSddl = 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 # After Confirm-Running the service must stay Running for this many one-second samples with the same
-# child process; a configured loopback port must accept connections at the end.
+# child process; a configured loopback port must accept at least once within that window.
 $HealthSamples = 20
+# Bounded retries: moving or opening a folder others may hold, and waiting for the SCM to finish a removal.
+$MoveAttempts = 5
+$RemovalAttempts = 10
 function Stop-Lifecycle([int]$Code, [string]$Detail) {
     Write-LifecycleLog "LC$Code $Detail"
     throw "LC$Code"
@@ -368,109 +563,272 @@ function Resolve-ServiceAccountSid {
     if ($account -ceq 'LocalSystem') { return 'S-1-5-18' }
     try { return Resolve-ServiceSid $account } catch { Stop-Lifecycle 22 'unresolvable service account' }
 }
-# Backup, harden and verify. Any failure restores the original ACLs before the caller proceeds.
-function Protect-AndVerify($Root, $ServiceSid, $BackupDir, $WithFiles = $false) {
-    $Root = Get-InstallRoot $Root
-    try { $backup = Backup-InstallAcl $Root $BackupDir } catch { Stop-Lifecycle 27 "backup $BackupDir" }
-    $failure = 25
-    try {
-        Protect-Install $Root $ServiceSid
-        Assert-SafeTree $Root $ServiceSid
-        if ($WithFiles) {
-            # Copy the binaries into files.new, verify it, then swap it in; all before anything is stopped.
-            $failure = 27
-            Backup-InstallFiles $Root $BackupDir
-            Assert-SafeTree (Join-Path $BackupDir 'files.new') ''
-            Publish-InstallBackup $BackupDir
-        }
-    } catch {
-        $detail = "hardening $Root"
-        try { Restore-InstallAcl $Root $backup } catch { Stop-Lifecycle 26 "restore $backup" }
-        Stop-Lifecycle $failure $detail
+# The protected backup folder holds the marker, the migration intent and the binary backup. It is created
+# strictly; one that already exists is reused only after it passes the same link and ACL checks, never changed.
+function Open-BackupDir($Dir) {
+    if ((Read-RootState $Dir) -eq 'Missing') {
+        try { New-ProtectedDirectory $Dir $BackupSddl } catch { Stop-Lifecycle 27 "create $Dir" }
     }
+    try { Assert-NoLinks $Dir; Assert-SafeTree $Dir '' }
+    catch { Write-LifecycleLog "LC$(Get-FailureCode $_) backup folder $Dir"; throw }
 }
-# Put the previous version back and start it. Used after a failed start and by the Rollback phase.
-function Restore-Previous($Root, $BackupDir) {
+function Write-RootMarker($Root, $BackupDir) {
+    $id = Read-NodeIdentity $Root
+    if (!$id -or $id.Reparse) { throw "root not readable $Root" }
+    Write-StateFile $BackupDir 'marker.txt' @($id.Key, $Root)
+}
+# The marker proves the helper itself created this very folder (volume, FileId and path).
+function Test-MarkerMatch($Root, $BackupDir) {
+    $marker = @(Read-StateFile $BackupDir 'marker.txt')
+    if ($marker.Count -ne 2) { return $false }
+    $id = Read-NodeIdentity $Root
+    return ($id -and !$id.Reparse -and $marker[0] -eq $id.Key -and $marker[1] -ieq $Root -and $id.Final -ieq $Root)
+}
+# In-place upgrade is allowed only for a marked root whose tree is still safe and link free; anything else migrates.
+function Test-FastPath($Root, $ServiceSid, $BackupDir) {
+    try {
+        if (!(Test-MarkerMatch $Root $BackupDir)) { Write-LifecycleLog 'no root marker, migration needed'; return $false }
+        Assert-NoLinks $Root
+        Assert-SafeTree $Root $ServiceSid
+        return $true
+    } catch { return $false }
+}
+function Assert-ConfigJson([byte[]]$Bytes) {
+    try { $config = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json }
+    catch { Stop-Lifecycle 37 'config.json is not valid JSON' }
+    if ($config -isnot [System.Management.Automation.PSCustomObject]) { Stop-Lifecycle 37 'config.json is not a JSON object' }
+}
+# Intent record: guid, root, FileId key of the old root, phase (pending until the upgrade is confirmed healthy).
+function Write-Intent($Dir, $Root, $Guid, $Key, $Phase) { Write-StateFile $Dir 'intent.txt' @($Guid, $Root, $Key, $Phase) }
+function Read-Intent($Dir, $Root) {
+    $lines = @(Read-StateFile $Dir 'intent.txt')
+    if ($lines.Count -ne 4 -or $lines[0] -notmatch '^[0-9a-f]{32}$' -or $lines[1] -ine $Root) { return $null }
+    [pscustomobject]@{ Guid = $lines[0]; Key = $lines[2]; Phase = $lines[3] }
+}
+function Complete-Migration($Root, $BackupDir) {
+    $intent = Read-Intent $BackupDir $Root
+    if ($intent -and $intent.Phase -ne 'committed') { Write-Intent $BackupDir $Root $intent.Guid $intent.Key 'committed' }
+}
+function Move-WithRetry($From, $To, $ExpectedKey) {
+    for ($i = 0; $i -lt $MoveAttempts; $i++) {
+        if ($i) { Wait-MoveRetry }
+        try { $result = Move-Directory $From $To $ExpectedKey } catch { $result = 5 }
+        if ($result -eq 0) { return }
+        if ($result -eq -1) { throw "identity changed $From" }
+    }
+    throw "move failed $From"
+}
+# Put the previous tree back from the intent record, whatever stopped the migration (a failure, a crash, a squatter).
+# Whatever holds the root name is renamed aside by handle (never entered or deleted), then the old tree is
+# renamed back after its FileId is checked against the record. $false when there is no migration to undo.
+function Undo-Migration($Root, $BackupDir) {
+    $intent = Read-Intent $BackupDir $Root
+    if (!$intent -or $intent.Phase -eq 'committed') { return $false }
+    $old = "$Root.old-$($intent.Guid)"
+    try {
+        $current = Read-NodeIdentity $Root
+        if (!($current -and $current.Key -eq $intent.Key)) {
+            $previous = Read-NodeIdentity $old
+            if (!($previous -and $previous.Key -eq $intent.Key)) {
+                # The old tree is gone: a root this helper created and marked is kept; anything else fails closed.
+                if (!($current -and (Test-MarkerMatch $Root $BackupDir))) { throw "previous tree not found, see $BackupDir\intent.txt" }
+                Write-LifecycleLog 'previous tree missing, keeping the marked root, see intent.txt'
+                Complete-Migration $Root $BackupDir
+                return $true
+            }
+            if ($current) { Move-WithRetry $Root "$Root.new-$($intent.Guid)" '' }
+            Move-WithRetry $old $Root $intent.Key
+        }
+        Restore-ServiceStart $Root $intent.Key
+        Remove-StateFile $BackupDir 'marker.txt'
+        Remove-StateFile $BackupDir 'intent.txt'
+    } catch { Stop-Disabled "restore $old" }
+    return $true
+}
+# A pending intent whose root is the marked root this helper created and that is serving (the upgrade went healthy and
+# only the commit was lost) is committed, never renamed under a running service; anything else is undone.
+function Resolve-PendingMigration($Root, $BackupDir) {
+    $intent = Read-Intent $BackupDir $Root
+    if (!$intent -or $intent.Phase -eq 'committed') { return }
+    if ((Read-ServiceStatus) -eq 'Running' -and (Test-MarkerMatch $Root $BackupDir)) {
+        Write-LifecycleLog 'pending intent on the running marked root, committing'
+        Complete-Migration $Root $BackupDir
+        return
+    }
+    Undo-Migration $Root $BackupDir | Out-Null
+}
+# The root cannot be verified or the previous tree cannot be put back: the service must not start from it.
+# Never nssm from the folder, never start; an administrator inspects the folder named in the log and re-runs the installer.
+function Stop-Disabled([string]$Detail) {
+    try { Disable-ServiceStart; $note = 'service disabled' } catch { $note = 'DISABLE FAILED' }
+    Stop-Lifecycle 30 "$Detail; $note"
+}
+# Start is re-enabled only when the root is the verified tree again (identity of the previous tree or of the marked root).
+function Restore-ServiceStart($Root, $Identity) {
+    if ((Read-ServiceStartMode) -ne 'Disabled') { return }
+    $found = Read-NodeIdentity $Root
+    if (!$found -or $found.Key -ne $Identity) { throw 'root is not the verified tree' }
+    Enable-ServiceStart
+    Write-LifecycleLog 'service start re-enabled'
+}
+# Put the previous version back and start it. Used after a failed start and by the Rollback phase. A migrated
+# root is undone by rename; a marked root gets its binaries copied back, and only when it still passes the marker check.
+function Restore-Previous($Root, $ServiceSid, $BackupDir) {
     try {
         Stop-ServiceForRollback
-        Restore-InstallFiles $Root $BackupDir
+        if (!(Undo-Migration $Root $BackupDir)) {
+            if (!(Test-FastPath $Root $ServiceSid $BackupDir)) { throw 'tree is not safe to restore into' }
+            Restore-InstallFiles $Root $BackupDir
+        }
         Invoke-Nssm start BalanzaService
         Confirm-Running
-    } catch { Stop-Lifecycle 30 'rollback failed' }
+    } catch { if ((Get-FailureCode $_) -ne 30) { Stop-Disabled 'rollback failed' }; throw }
 }
-# Prepare could not stop the service. Nothing was copied over yet and the hardened ACL stays (restoring
-# the original would reopen the unsafe state), so the service is brought back to Running: 33 when it is,
-# 34 when that cannot be confirmed.
-function Resume-AfterFailedStop {
+# Prepare stopped (or failed to stop) the service but the previous tree is in place: the service is brought back to
+# Running, with the given code when it is and 34 when that cannot be confirmed.
+function Resume-AfterFailedStop([int]$Code = 33, [string]$Detail = 'stop failed, service resumed') {
     try {
         if ((Read-ServiceStatus) -ne 'Running') { Stop-ServiceForRollback; Invoke-Nssm start BalanzaService }
         Confirm-Running
     } catch { Stop-Lifecycle 34 'stop failed and service not confirmed running' }
-    Stop-Lifecycle 33 'stop failed, service resumed'
+    Stop-Lifecycle $Code $Detail
 }
-# The service is Running; it must stay so, with the same child and a listening port, for the whole window.
+function Stop-ForPhase($Phase) {
+    try { Stop-RegisteredService }
+    catch {
+        $stopError = $_
+        # 23 means the status was never acted on: nothing to resume.
+        if ($Phase -eq 'Prepare' -and (Get-FailureCode $stopError) -ne 23) {
+            Write-LifecycleLog "STOP failed LC$(Get-FailureCode $stopError) $($stopError.Exception.Message)"
+            Resume-AfterFailedStop
+        }
+        throw $stopError
+    }
+}
+function Open-PinnedRoot($Root) {
+    for ($i = 0; $i -lt $MoveAttempts; $i++) {
+        if ($i) { Wait-MoveRetry }
+        try { return Open-PinnedDirectory $Root } catch { }
+    }
+    Stop-Lifecycle 35 "folder in use $Root"
+}
+# The root is not provably ours: pin it, keep config.json, move the whole tree aside by handle and build a new
+# protected root. Logs stay in the .old folder. Returns 11.
+function Invoke-Migration($Root, $ServiceSid, $BackupDir) {
+    $pinned = Open-PinnedRoot $Root
+    try {
+        $id = Read-PinnedIdentity $pinned
+        if ($id.Reparse -or $id.Final -ine $Root) { Stop-Lifecycle 21 "root resolves to $($id.Final)" }
+        try { $config = Read-ConfigBytes $Root } catch { Stop-Lifecycle 37 "config.json under $Root" }
+        Assert-ConfigJson $config
+        $guid = [guid]::NewGuid().ToString('N')
+        try { Write-Intent $BackupDir $Root $guid $id.Key 'pending' } catch { Stop-Lifecycle 27 "intent $BackupDir" }
+        Stop-ForPhase 'Prepare'
+        $moved = $false
+        for ($i = 0; $i -lt $MoveAttempts -and !$moved; $i++) {
+            if ($i) { Wait-MoveRetry }
+            $moved = (Move-Pinned $pinned "$Root.old-$guid") -eq 0
+        }
+        if (!$moved) { Resume-AfterFailedStop 35 'folder in use, nothing moved' }
+        $pinned.Dispose()
+        try {
+            New-ProtectedRoot $Root
+            New-ProtectedTree $Root $ServiceSid
+            Write-NewFile "$Root\app\config.json" $config
+            Assert-SafeTree $Root $ServiceSid
+            Write-RootMarker $Root $BackupDir
+        } catch {
+            $failure = $_
+            Write-LifecycleLog "MIGRATE failed $($failure.Exception.Message)"
+            Undo-Migration $Root $BackupDir | Out-Null
+            Resume-AfterFailedStop $(if ($failure.Exception.Message -like '*failed 183*') { 36 } else { 38 }) 'migration failed, previous installation restored'
+        }
+    } finally { $pinned.Dispose() }
+    return 11
+}
+# The service is Running; it must stay so, with the same child and a port that accepted at least once, for the whole window.
 function Confirm-Healthy($Root) {
     $child = $null
-    $listening = $null
+    $configured = $false
+    $accepted = $false
     for ($i = 0; $i -lt $HealthSamples; $i++) {
         Wait-HealthInterval
-        $sample = Read-ServiceHealth $Root
+        try { $sample = Read-ServiceHealth $Root } catch { Fail-Health "probe failed $($_.Exception.Message)" }
         if ($sample.Status -ne 'Running') { Fail-Health "status $($sample.Status)" }
         if ($child -and $sample.Child -ne $child) { Fail-Health 'child process restarted' }
         if (!$child) { $child = $sample.Child }
-        $listening = $sample.Listening
+        if ($null -ne $sample.Listening) { $configured = $true }
+        if ($sample.Listening) { $accepted = $true }
     }
     if (!$child) { Fail-Health 'no child process' }
-    if ($listening -eq $false) { Fail-Health 'port not listening' }
+    if ($configured -and !$accepted) { Fail-Health 'port not listening' }
 }
 function Fail-Health($Detail) {
     Write-LifecycleLog "HEALTH $Detail"
     throw 'unhealthy'
 }
+# After nssm remove the SCM may still list the service: 1072 is marked for deletion; exit 0 with Stopped is a removal still pending.
+function Confirm-Removed {
+    for ($i = 0; $i -lt $RemovalAttempts; $i++) {
+        if ($i) { Wait-RemovalInterval }
+        switch (Read-ServiceCode) {
+            1060 { return }
+            1072 { Write-LifecycleLog 'service marked for deletion'; return }
+            0 { if ((Read-ServiceStatus) -ne 'Stopped') { Stop-Lifecycle 23 'service still registered' } }
+            default { Stop-Lifecycle 23 'service still registered' }
+        }
+    }
+    Stop-Lifecycle 23 'service still registered'
+}
+# No service: the folder is created strictly and protected in the same call. An empty folder is deleted by handle,
+# non-recursively, and created again; nothing already there is adopted. The marker records the folder just created.
 function Initialize-FreshRoot($Root, $BackupDir) {
     $Root = Get-InstallRoot $Root
     Assert-NoLinks $Root
+    Open-BackupDir $BackupDir
     switch (Read-RootState $Root) {
-        'Missing' {
-            try { New-ProtectedRoot $Root; Assert-SafeTree $Root '' } catch { Stop-Lifecycle 25 "create $Root" }
-        }
-        'Empty' { Protect-AndVerify $Root '' $BackupDir }
+        'Missing' { }
+        'Empty' { try { Remove-EmptyRoot $Root } catch { Stop-Lifecycle 28 "empty folder $Root" } }
         default { Stop-Lifecycle 28 $Root }
     }
+    try { New-ProtectedRoot $Root; Assert-SafeTree $Root ''; Write-RootMarker $Root $BackupDir } catch { Stop-Lifecycle 25 "create $Root" }
 }
 function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
     $Root = Get-InstallRoot $Root
     $exists = Test-RegisteredService
     if (!$exists) {
         if ($Phase -eq 'Uninstall') { return 0 }
-        if ($Phase -eq 'Prepare') { Initialize-FreshRoot $Root $BackupDir | Out-Null; return 10 }
+        if ($Phase -eq 'Prepare') { Initialize-FreshRoot $Root $BackupDir; return 10 }
         if ($Phase -ne 'Fresh') { Stop-Lifecycle 23 'service disappeared' }
         Assert-NoLinks $Root
         Assert-SafeTree $Root 'S-1-5-18'
     } else {
         if ($Phase -eq 'Fresh') { Stop-Lifecycle 23 'unexpected service' }
         Assert-Registration $Root
-        if ($Phase -eq 'Rollback') { Restore-Previous $Root $BackupDir; return 0 }
         $sid = Resolve-ServiceAccountSid
-        Assert-NoLinks $Root
-        if ($Phase -eq 'Prepare') { Protect-AndVerify $Root $sid $BackupDir $true | Out-Null }
-        else { Assert-SafeTree $Root $sid }
+        if ($Phase -eq 'Rollback') { Restore-Previous $Root $sid $BackupDir; return 0 }
+        if ($Phase -eq 'Prepare') {
+            Open-BackupDir $BackupDir
+            # An interrupted migration is undone first; the station then migrates again from its old tree.
+            Resolve-PendingMigration $Root $BackupDir
+            if (!(Test-FastPath $Root $sid $BackupDir)) { return Invoke-Migration $Root $sid $BackupDir }
+            Restore-ServiceStart $Root (Read-NodeIdentity $Root).Key
+            # Marked and safe: upgrade in place, no ACL change and no rename. Binaries are copied into files.new,
+            # verified and swapped in, all before anything is stopped.
+            try {
+                Backup-InstallFiles $Root $BackupDir
+                Assert-SafeTree (Join-Path $BackupDir 'files.new') ''
+                Publish-InstallBackup $BackupDir
+            } catch { Stop-Lifecycle 27 "binary backup $BackupDir" }
+        } else {
+            Assert-NoLinks $Root
+            Assert-SafeTree $Root $sid
+        }
         if ($Phase -in 'Prepare','Uninstall','Restart') {
-            try { Stop-RegisteredService }
-            catch {
-                $stopError = $_
-                # 23 means the status was never acted on: nothing to resume.
-                if ($Phase -eq 'Prepare' -and (Get-FailureCode $stopError) -ne 23) { Resume-AfterFailedStop }
-                throw $stopError
-            }
+            Stop-ForPhase $Phase
             if ($Phase -eq 'Uninstall') {
                 Invoke-Nssm remove BalanzaService confirm
-                # 1072: marked for deletion, SCM removes it when the last handle closes. The removal succeeded.
-                switch (Read-ServiceCode) {
-                    1060 { }
-                    1072 { Write-LifecycleLog 'service marked for deletion' }
-                    default { Stop-Lifecycle 23 'service still registered' }
-                }
+                Confirm-Removed
             }
             if ($Phase -ne 'Restart') { return 0 }
         }
@@ -488,8 +846,8 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         Invoke-Nssm set BalanzaService AppRotateBytes 1048576
     }
     if ($Phase -eq 'Upgrade') {
-        try { Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root; return 0 } catch { }
-        Restore-Previous $Root $BackupDir
+        try { Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root; Complete-Migration $Root $BackupDir; return 0 } catch { }
+        Restore-Previous $Root $sid $BackupDir
         Stop-Lifecycle 29 'upgrade rolled back'
     }
     Invoke-Nssm start BalanzaService
