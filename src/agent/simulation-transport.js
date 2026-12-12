@@ -1,7 +1,6 @@
 'use strict';
 
 const { request: httpsRequest } = require('node:https');
-const { Readable } = require('node:stream');
 const { X509Certificate } = require('node:crypto');
 
 // A wrapper, bound function or proxy cannot inherit a transport's authority.
@@ -47,6 +46,19 @@ function scriptedTransport(fixtures) {
   return Object.freeze(request);
 }
 
+// Readable.toWeb() throws an uncaught ERR_INVALID_STATE on Node 18/20 when the body is cancelled
+// (the IncomingMessage 'close' handler closes an already closed controller). Bridge by hand.
+function webBody(response) {
+  const chunks = response[Symbol.asyncIterator]();
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await chunks.next();
+      if (done) controller.close(); else controller.enqueue(value);
+    },
+    cancel() { response.destroy(); },
+  });
+}
+
 function loopbackTransport(origins, ca) {
   const entries = typeof origins === 'string' ? [[null, origins]] : Object.entries(structuredClone(origins));
   const targets = new Map();
@@ -78,7 +90,7 @@ function loopbackTransport(origins, ca) {
       const req = httpsRequest({
         hostname: '127.0.0.1', port: target.port, path: endpoint.pathname, ca,
         method: 'POST', headers, signal, agent: false, rejectUnauthorized: true,
-      }, response => resolve({ status: response.statusCode, body: Readable.toWeb(response) }));
+      }, response => resolve({ status: response.statusCode, body: webBody(response) }));
       req.on('error', reject);
       req.end(body);
     });
