@@ -233,3 +233,13 @@ test('hard links inside the tree are refused with 21 before any hardening', () =
 	assert.match(real, /mklink \/H/);
 	assert.match(real, /Expect-Code 21 \{ Invoke-Lifecycle 'Prepare'/);
 });
+
+test('parts absent at baseline are optional: READY is a manifest and restore removes what the upgrade added', () => {
+	const adapters = lifecycle.match(/# Begin security adapters([\s\S]*?)# End security adapters/)[1];
+	assert.match(adapters, /\$OptionalParts = 'service-lifecycle\.ps1'/);
+	assert.match(adapters, /function Backup-InstallFiles[\s\S]+\$part -in \$OptionalParts\) \{ continue \}[\s\S]+Set-Content -LiteralPath "\$target\\READY" -Value \$done/);
+	assert.match(adapters, /function Restore-InstallFiles[\s\S]+Incomplete binary backup[\s\S]+Remove-Item -LiteralPath "\$Root\\\$part" -Force/);
+	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
+	assert.match(real, /Baseline layout[\s\S]+Backup-InstallFiles[\s\S]+READY[\s\S]+Restore-InstallFiles[\s\S]+helper absent/i);
+	assert.match(real, /required part missing fails closed/i);
+});

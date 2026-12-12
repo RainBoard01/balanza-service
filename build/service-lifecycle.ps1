@@ -48,6 +48,8 @@ function Stop-ServiceForRollback {
 
 # Begin security adapters
 $InstallParts = 'node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\src', 'app\node_modules'
+# Not shipped by the baseline installer (45d5700): skipped when absent; the others must exist.
+$OptionalParts = 'service-lifecycle.ps1'
 function Invoke-Icacls {
     & "$env:SystemRoot\System32\icacls.exe" @args | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
@@ -170,20 +172,31 @@ function Backup-InstallFiles($Root, $Dir) {
     $target = Join-Path $Dir 'files'
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
     New-Item -ItemType Directory -Path $target | Out-Null
+    $done = @()
     foreach ($part in $InstallParts) {
+        if (!(Test-Path -LiteralPath "$Root\$part") -and $part -in $OptionalParts) { continue }
         $to = Join-Path $target $part
         New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
         Copy-Item -LiteralPath "$Root\$part" -Destination $to -Recurse -Force
+        $done += $part
     }
-    Set-Content -LiteralPath "$target\READY" -Value 'ok' -Encoding ASCII
+    # READY lists the parts that were backed up.
+    Set-Content -LiteralPath "$target\READY" -Value $done -Encoding ASCII
 }
 function Restore-InstallFiles($Root, $Dir) {
     $source = Join-Path $Dir 'files'
     if (!(Test-Path -LiteralPath "$source\READY")) { throw 'No binary backup' }
+    $done = @(Get-Content -LiteralPath "$source\READY")
+    foreach ($part in $InstallParts) {
+        if ($part -notin $done -and $part -notin $OptionalParts) { throw 'Incomplete binary backup' }
+    }
     foreach ($part in 'app\src', 'app\node_modules') {
         if (Test-Path -LiteralPath "$Root\$part") { Remove-Item -LiteralPath "$Root\$part" -Recurse -Force }
     }
-    foreach ($part in $InstallParts) { Copy-Item -LiteralPath "$source\$part" -Destination "$Root\$part" -Recurse -Force }
+    foreach ($part in $InstallParts) {
+        if ($part -in $done) { Copy-Item -LiteralPath "$source\$part" -Destination "$Root\$part" -Recurse -Force }
+        elseif (Test-Path -LiteralPath "$Root\$part") { Remove-Item -LiteralPath "$Root\$part" -Force }   # added by the upgrade
+    }
 }
 function Restore-InstallAcl($Root, $File) {
     Invoke-Icacls (Split-Path -Parent $Root) /restore $File /C /L /Q

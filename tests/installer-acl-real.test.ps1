@@ -140,6 +140,26 @@ try {
     }
     Assert-True (!(Test-Path -LiteralPath "$app\app\src\stale.js")) 'stale file survived the restore'
     Write-Output 'PASS binary backup and restore round trip'
+
+    # Baseline layout: the 45d5700 installer never shipped the helper. Backup must still succeed.
+    Set-Parts 'old'
+    Remove-Item -LiteralPath "$app\service-lifecycle.ps1" -Force
+    Backup-InstallFiles $app "$work\files-baseline"
+    $manifest = @(Get-Content -LiteralPath "$work\files-baseline\files\READY")
+    Assert-True ($manifest -notcontains 'service-lifecycle.ps1' -and $manifest -contains 'app\src' -and $manifest.Count -eq $InstallParts.Count - 1) "unexpected manifest: $manifest"
+    Set-Parts 'new'    # the upgrade adds the helper
+    Restore-InstallFiles $app "$work\files-baseline"
+    Assert-True (!(Test-Path -LiteralPath "$app\service-lifecycle.ps1")) 'helper absent expected after restore'
+    foreach ($part in $InstallParts | Where-Object { $_ -ne 'service-lifecycle.ps1' }) {
+        $file = if ($part -like 'app\*') { "$app\$part\a.js" } else { "$app\$part" }
+        Assert-True ((Get-Content -LiteralPath $file -Raw).Trim() -eq 'old') "baseline part not restored: $part"
+    }
+    # A required part missing fails closed: no READY, so no restore can follow.
+    Remove-Item -LiteralPath "$app\app\node_modules" -Recurse -Force
+    $threw = $false
+    try { Backup-InstallFiles $app "$work\files-baseline" } catch { $threw = $true }
+    Assert-True ($threw -and !(Test-Path -LiteralPath "$work\files-baseline\files\READY")) 'required part missing must fail closed'
+    Write-Output 'PASS baseline-layout backup and restore (helper optional, required parts enforced)'
 }
 finally {
     foreach ($link in @(Read-LinkedPaths $work | Where-Object { $_.StartsWith($work) -and $_ -ne $work })) {
