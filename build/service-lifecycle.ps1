@@ -12,7 +12,9 @@ $ErrorActionPreference = 'Stop'
 # service could not be confirmed Running, 35 folder in use, cannot be moved (nothing changed, service running),
 # 36 the folder name was taken during the migration (previous installation restored and started),
 # 37 config.json missing or unsafe (nothing changed), 38 migration failed after the move (previous restored
-# and started), 1 other. 26 is retired.
+# and started), 39 installer-only (unsafe {app}), 40 previous version restored but its start was not confirmed (start stays
+# auto), 41 previous version could not be restored, the marked new root is kept, 42 undo failed while the service is still
+# running (start disabled), 1 other. 26 is retired.
 # Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
@@ -605,10 +607,12 @@ function Read-Intent($Dir, $Root) {
     if ($lines.Count -ne 4 -or $lines[0] -notmatch '^[0-9a-f]{32}$' -or $lines[1] -ine $Root) { return $null }
     [pscustomobject]@{ Guid = $lines[0]; Key = $lines[2]; Phase = $lines[3] }
 }
-function Complete-Migration($Root, $BackupDir) {
+# Phases: pending, healthy (Confirm-Healthy passed in Upgrade), committed.
+function Set-MigrationPhase($Root, $BackupDir, $Phase) {
     $intent = Read-Intent $BackupDir $Root
-    if ($intent -and $intent.Phase -ne 'committed') { Write-Intent $BackupDir $Root $intent.Guid $intent.Key 'committed' }
+    if ($intent -and $intent.Phase -ne 'committed') { Write-Intent $BackupDir $Root $intent.Guid $intent.Key $Phase }
 }
+function Complete-Migration($Root, $BackupDir) { Set-MigrationPhase $Root $BackupDir 'committed' }
 function Move-WithRetry($From, $To, $ExpectedKey) {
     for ($i = 0; $i -lt $MoveAttempts; $i++) {
         if ($i) { Wait-MoveRetry }
@@ -620,7 +624,8 @@ function Move-WithRetry($From, $To, $ExpectedKey) {
 }
 # Put the previous tree back from the intent record, whatever stopped the migration (a failure, a crash, a squatter).
 # Whatever holds the root name is renamed aside by handle (never entered or deleted), then the old tree is
-# renamed back after its FileId is checked against the record. $false when there is no migration to undo.
+# renamed back after its FileId is checked against the record. $false when there is no migration to undo, 'kept' when the
+# old tree is gone and the marked root stays, 'restored' otherwise.
 function Undo-Migration($Root, $BackupDir) {
     $intent = Read-Intent $BackupDir $Root
     if (!$intent -or $intent.Phase -eq 'committed') { return $false }
@@ -634,7 +639,7 @@ function Undo-Migration($Root, $BackupDir) {
                 if (!($current -and (Test-MarkerMatch $Root $BackupDir))) { throw "previous tree not found, see $BackupDir\intent.txt" }
                 Write-LifecycleLog 'previous tree missing, keeping the marked root, see intent.txt'
                 Complete-Migration $Root $BackupDir
-                return $true
+                return 'kept'
             }
             if ($current) { Move-WithRetry $Root "$Root.new-$($intent.Guid)" '' }
             Move-WithRetry $old $Root $intent.Key
@@ -643,19 +648,24 @@ function Undo-Migration($Root, $BackupDir) {
         Remove-StateFile $BackupDir 'marker.txt'
         Remove-StateFile $BackupDir 'intent.txt'
     } catch { Stop-Disabled "restore $old" }
-    return $true
+    return 'restored'
 }
-# A pending intent whose root is the marked root this helper created and that is serving (the upgrade went healthy and
-# only the commit was lost) is committed, never renamed under a running service; anything else is undone.
+# A pending intent is committed only when Upgrade recorded 'healthy' (Confirm-Healthy passed) and the root is still the
+# marked root; a running service alone is not health. Anything else is undone, with the service stopped first.
 function Resolve-PendingMigration($Root, $BackupDir) {
     $intent = Read-Intent $BackupDir $Root
     if (!$intent -or $intent.Phase -eq 'committed') { return }
-    if ((Read-ServiceStatus) -eq 'Running' -and (Test-MarkerMatch $Root $BackupDir)) {
-        Write-LifecycleLog 'pending intent on the running marked root, committing'
+    if ($intent.Phase -eq 'healthy' -and (Test-MarkerMatch $Root $BackupDir)) {
+        Write-LifecycleLog 'healthy phase recorded on the marked root, committing'
         Complete-Migration $Root $BackupDir
         return
     }
-    Undo-Migration $Root $BackupDir | Out-Null
+    if ((Read-ServiceStatus) -eq 'Running') { Stop-ForPhase 'Prepare' }
+    try { Undo-Migration $Root $BackupDir | Out-Null }
+    catch {
+        if ((Get-FailureCode $_) -eq 30 -and (Read-ServiceStatus) -eq 'Running') { Stop-Lifecycle 42 'undo failed, service still running, start disabled' }
+        throw
+    }
 }
 # The root cannot be verified or the previous tree cannot be put back: the service must not start from it.
 # Never nssm from the folder, never start; an administrator inspects the folder named in the log and re-runs the installer.
@@ -673,16 +683,21 @@ function Restore-ServiceStart($Root, $Identity) {
 }
 # Put the previous version back and start it. Used after a failed start and by the Rollback phase. A migrated
 # root is undone by rename; a marked root gets its binaries copied back, and only when it still passes the marker check.
+# The service is disabled only when the previous tree could not be put back or verified; once it is back, a start that
+# fails or is slow keeps start=auto and ends with 40. With the old tree gone and the marked root kept, the previous
+# version was not restored: 41 whatever the start does.
 function Restore-Previous($Root, $ServiceSid, $BackupDir) {
     try {
         Stop-ServiceForRollback
-        if (!(Undo-Migration $Root $BackupDir)) {
+        $undone = Undo-Migration $Root $BackupDir
+        if (!$undone) {
             if (!(Test-FastPath $Root $ServiceSid $BackupDir)) { throw 'tree is not safe to restore into' }
             Restore-InstallFiles $Root $BackupDir
         }
-        Invoke-Nssm start BalanzaService
-        Confirm-Running
-    } catch { if ((Get-FailureCode $_) -ne 30) { Stop-Disabled 'rollback failed' }; throw }
+    } catch { if ((Get-FailureCode $_) -notin 30, 42) { Stop-Disabled 'rollback failed' }; throw }
+    try { Invoke-Nssm start BalanzaService; Confirm-Running }
+    catch { if ($undone -ne 'kept') { Stop-Lifecycle 40 'previous version restored, start not confirmed' } }
+    if ($undone -eq 'kept') { Stop-Lifecycle 41 'previous version missing, marked root kept' }
 }
 # Prepare stopped (or failed to stop) the service but the previous tree is in place: the service is brought back to
 # Running, with the given code when it is and 34 when that cannot be confirmed.
@@ -846,7 +861,12 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         Invoke-Nssm set BalanzaService AppRotateBytes 1048576
     }
     if ($Phase -eq 'Upgrade') {
-        try { Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root; Complete-Migration $Root $BackupDir; return 0 } catch { }
+        try {
+            # A start mode left disabled by an earlier safe failure is re-enabled only once the root is proven ours.
+            if (Test-MarkerMatch $Root $BackupDir) { Restore-ServiceStart $Root (Read-NodeIdentity $Root).Key }
+            Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root
+            Set-MigrationPhase $Root $BackupDir 'healthy'; Complete-Migration $Root $BackupDir; return 0
+        } catch { }
         Restore-Previous $Root $sid $BackupDir
         Stop-Lifecycle 29 'upgrade rolled back'
     }

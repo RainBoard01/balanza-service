@@ -71,9 +71,10 @@ test('an unverifiable or un-undoable root never starts: sc.exe disables it, noth
 	const undo = decisions.match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
 	assert.match(undo, /Test-MarkerMatch \$Root \$BackupDir[\s\S]+previous tree not found, see \$BackupDir\\intent\.txt[\s\S]+Restore-ServiceStart \$Root \$intent\.Key[\s\S]+catch \{ Stop-Disabled/);
 	assert.doesNotMatch(undo, /Stop-Lifecycle 30|Invoke-Nssm/);
-	assert.match(decisions, /function Restore-Previous[\s\S]+catch \{ if \(\(Get-FailureCode \$_\) -ne 30\) \{ Stop-Disabled 'rollback failed' \}; throw \}/);
+	assert.match(decisions, /function Restore-Previous[\s\S]+catch \{ if \(\(Get-FailureCode \$_\) -notin 30, 42\) \{ Stop-Disabled 'rollback failed' \}; throw \}\s+try \{ Invoke-Nssm start BalanzaService; Confirm-Running \}\s+catch \{ if \(\$undone -ne 'kept'\) \{ Stop-Lifecycle 40[\s\S]+Stop-Lifecycle 41/);
 	assert.match(decisions, /function Restore-ServiceStart[\s\S]+-ne 'Disabled'[\s\S]+\$found\.Key -ne \$Identity[\s\S]+Enable-ServiceStart/);
-	assert.match(decisions, /function Resolve-PendingMigration[\s\S]+Read-ServiceStatus\) -eq 'Running' -and \(Test-MarkerMatch[\s\S]+Complete-Migration[\s\S]+Undo-Migration/);
+	assert.match(decisions, /function Resolve-PendingMigration[\s\S]+Phase -eq 'healthy' -and \(Test-MarkerMatch[\s\S]+Complete-Migration[\s\S]+Read-ServiceStatus\) -eq 'Running'\) \{ Stop-ForPhase 'Prepare' \}[\s\S]+Undo-Migration[\s\S]+Stop-Lifecycle 42/);
+	assert.match(decisions, /function Undo-Migration[\s\S]+return 'kept'[\s\S]+return 'restored'/);
 	assert.match(decisions, /function Open-BackupDir[\s\S]+LC\$\(Get-FailureCode \$_\) backup folder \$Dir"; throw/);
 	assert.match(adaptersOf(), /result == 123 \|\| result == 87 \|\| result == 161\) result = RenameTo\(handle, @"\\\?\?\\" \+ newPath\)/);
 	const message = code => iss.match(new RegExp('\\n    ' + code + ': Result := ([^\\n]+)'))[1];
@@ -83,6 +84,22 @@ test('an unverifiable or un-undoable root never starts: sc.exe disables it, noth
 	for (const text of ['move-back,move-back,disable', "$moveBackResult = 183", "$startMode -ne 'Disabled'", 'bverify,write-intent,verify,files,verify,publish,stop,stopped', "'bverify,disable'", 'LC20 backup folder C:']) assert.ok(mock.includes(text), text);
 	for (const text of ['sc config BalanzaService start= disabled', 'DISABLE FAILED', 'intent.txt', 'start= auto', '161', 'la carpeta nombrada en el registro']) assert.ok(readDoc().includes(text), text);
 	assert.doesNotMatch(readDoc(), /tras endurecer y verificar/);
+});
+
+test('recovery codes (AG-04d): 40 keeps start=auto, 41 keeps the marked new root, 42 means still running; healthy gates the commit', () => {
+	const decisions = decisionsOf();
+	const restore = decisions.match(/function Restore-Previous[\s\S]+?\n\}\n/)[0];
+	assert.ok(restore.indexOf('Stop-Disabled') < restore.indexOf('Stop-Lifecycle 40'));
+	assert.doesNotMatch(restore.split('Invoke-Nssm start')[1], /Stop-Disabled|Disable-ServiceStart/);
+	assert.match(decisions, /function Set-MigrationPhase[\s\S]+function Complete-Migration[^\n]+'committed'/);
+	const upgrade = decisions.match(/if \(\$Phase -eq 'Upgrade'\) \{[\s\S]+?\n    \}\n/)[0];
+	assert.ok(upgrade.indexOf('Restore-ServiceStart') < upgrade.indexOf('Invoke-Nssm start') && upgrade.indexOf('Confirm-Healthy') < upgrade.indexOf("'healthy'"));
+	const message = code => iss.match(new RegExp('\\n    ' + code + ': Result := ([^\\n]+)'))[1];
+	assert.ok(/se conserva/.test(message(40)) && /no se pudo restaurar/.test(message(41)) && /sigue en ejecucion/.test(message(42)) && !/no se inicio/.test(message(42)));
+	assert.match(iss, /\(Result = 29\) or \(Result = 30\) or \(Result = 40\) or \(Result = 41\)/);
+	const mock = fs.readFileSync(path.join(__dirname, 'installer-upgrade.test.ps1'), 'utf8');
+	for (const text of ["'healthy,committed'", 'Check Upgrade 40', 'Check Rollback 41', 'Check Upgrade 41', "Check Prepare 42", "$startMode = 'Disabled'; Check Upgrade 0 'verify,enable,start"]) assert.ok(mock.includes(text), text);
+	for (const text of ['código 40', 'código 41', 'código 42', "fase `healthy`", 'start=auto']) assert.ok(readDoc().includes(text), text);
 });
 
 test('migration pins the root, checks config.json on one handle, writes the intent before the rename, then recreates strictly', () => {
@@ -101,7 +118,7 @@ test('rollback and recovery: the previous tree comes back by FileId, whatever ho
 	const undo = decisionsOf().match(/function Undo-Migration[\s\S]+?\n\}\n/)[0];
 	assert.match(undo, /Phase -eq 'committed'[\s\S]+\$current\.Key -eq \$intent\.Key[\s\S]+\$previous\.Key -eq \$intent\.Key[\s\S]+Move-WithRetry \$Root "\$Root\.new-[\s\S]+Move-WithRetry \$old \$Root \$intent\.Key[\s\S]+marker\.txt[\s\S]+intent\.txt[\s\S]+Stop-Disabled/);
 	assert.doesNotMatch(undo, /Remove-Item|Remove-TreeNoLinks|Copy-/);
-	assert.match(decisionsOf(), /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Undo-Migration[\s\S]+Test-FastPath[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
+	assert.match(decisionsOf(), /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Undo-Migration[\s\S]+Test-FastPath[\s\S]+Restore-InstallFiles[\s\S]+Stop-Disabled[\s\S]+Invoke-Nssm start BalanzaService; Confirm-Running[\s\S]+Stop-Lifecycle 40/);
 	// Recursive file operations exist only as the walkers, which refuse a reparse point and never descend into it.
 	for (const walker of ['Copy-TreeNoLinks', 'Remove-TreeNoLinks']) {
 		const body = adaptersOf().match(new RegExp('function ' + walker + '[\\s\\S]+?\\n\\}\\n'))[0];
@@ -279,7 +296,7 @@ test('binary backup precedes the stop; failed start rolls back, restarts and con
 	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback'\)/);
 	assert.match(lifecycle, /Backup-InstallFiles \$Root \$BackupDir\s+Assert-SafeTree \(Join-Path \$BackupDir 'files\.new'\) ''\s+Publish-InstallBackup \$BackupDir\s+\} catch \{ Stop-Lifecycle 27[\s\S]+Stop-ForPhase \$Phase/);
 	for (const item of ['node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\\src', 'app\\node_modules', 'READY']) assert.ok(lifecycle.includes(item), item);
-	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running[\s\S]+Stop-Disabled/);
+	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Stop-Disabled[\s\S]+Invoke-Nssm start BalanzaService; Confirm-Running[\s\S]+Stop-Lifecycle 40/);
 	assert.match(lifecycle, /\$Phase -eq 'Upgrade'[\s\S]+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
 	assert.match(lifecycle, /\$Phase -eq 'Rollback'\) \{ Restore-Previous/);
 	assert.match(iss, /procedure DeinitializeSetup\(\);[\s\S]+Prepared and not Completed[\s\S]+RunLifecycle\('Rollback'\)/);
@@ -378,7 +395,7 @@ test('binary backup is built in files.new and swapped by rename; a broken source
 test('after Confirm-Running the upgrade checks service, child process and port through adapters; unhealthy rolls back', () => {
 	const decisions = decisionsOf();
 	assert.match(decisions, /\$HealthSamples = 20/);
-	assert.match(decisions, /Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root; Complete-Migration \$Root \$BackupDir; return 0 \} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
+	assert.match(decisions, /Test-MarkerMatch \$Root \$BackupDir\) \{ Restore-ServiceStart[\s\S]+Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root\s+Set-MigrationPhase \$Root \$BackupDir 'healthy'; Complete-Migration \$Root \$BackupDir; return 0\s+\} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
 	assert.match(decisions, /function Confirm-Healthy[\s\S]+Read-ServiceHealth \$Root \} catch \{ Fail-Health "probe failed[\s\S]+child process restarted[\s\S]+\$accepted = \$true[\s\S]+\$configured -and !\$accepted\) \{ Fail-Health 'port not listening'/);
 	const adapters = serviceOf();
 	assert.match(adapters, /function Read-ServiceHealth[\s\S]+Win32_Service[\s\S]+ParentProcessId[\s\S]+CreationDate[\s\S]+Read-ServicePort \$Root[\s\S]+function Read-ServicePort[\s\S]+app\\config\.json[\s\S]+function Test-LoopbackPort[\s\S]+ConnectAsync\('127\.0\.0\.1'/);
