@@ -200,6 +200,44 @@ test('reservation precedes POST; failed restoration cannot publish a binding or 
   assert.equal(f.reports.length, 1);
 });
 
+test('exhaustion blocks all requests even with discovery disabled', async () => {
+  const sequence = Number.MAX_SAFE_INTEGER;
+  const f = fixture({ production }, {}, { production: { sequence } });
+  assert.deepEqual(await f.agent(null).tick(), { production: 'blocked' });
+  assert.deepEqual(f.request.history(), []);
+  assert.deepEqual(f.store.status('production'), { sequence, linked: true });
+});
+
+test('final sequence blocks heartbeat during inventory backoff', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const sequence = Number.MAX_SAFE_INTEGER;
+  const f = fixture({ production }, { production: [{ status: 503 }] }, { production: { sequence: sequence - 1 } });
+  const agent = f.agent();
+  assert.deepEqual(await agent.tick(), online);
+  assert.equal(f.reports[0].data.sequence, sequence);
+  const before = f.request.history();
+  assert.deepEqual(await agent.tick(), { production: 'blocked' });
+  assert.deepEqual(f.request.history(), before);
+  assert.deepEqual(f.store.status('production'), { sequence, linked: true });
+});
+
+test('fresh registration replaces an exhausted counter', async () => {
+  const installationId = randomUUID();
+  let saved = { installationId, origin: production, env: 'production', sequence: Number.MAX_SAFE_INTEGER };
+  const store = {
+    identity: () => installationId, read: () => saved, write: (_, value) => { saved = value; },
+    take: () => ({ origin: production, code: '12345678' }),
+  };
+  const registration = { agentId: randomUUID(), agentToken: 'p'.repeat(43), sessionGeneration: 8 };
+  const request = scriptedTransport({ [production]: {
+    register: { status: 201, body: registration },
+    heartbeat: { body: { sessionGeneration: 8, lastHeartbeatAt: new Date().toISOString() } },
+  } });
+  assert.deepEqual(await createAgent({ origins: { production }, store, request, hostname: 'test' }).tick(), online);
+  assert.deepEqual(saved.registration, registration);
+  assert.equal(saved.sequence, undefined);
+});
+
 test('corrupt or exhausted sequence never wraps or sends', async () => {
   for (const sequence of [null, -1, '2', 1.5, Number.MAX_SAFE_INTEGER]) {
     const f = fixture({ production }, {}, { production: { sequence } });

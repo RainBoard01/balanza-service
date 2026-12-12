@@ -135,7 +135,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const marker = { env, origin, installationId };
       let registration = saved?.registration;
       if (pending == null && saved?.sequence !== undefined) {
-        if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0) return 'blocked';
+        if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0 || saved.sequence === Number.MAX_SAFE_INTEGER) return 'blocked';
         marker.sequence = saved.sequence;
       }
       if (pending != null) {
@@ -164,7 +164,6 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       // Reserve before IO, in the same token-free fence as heartbeat. Gaps are safe.
       const due = inventory.due();
       if (due) {
-        if (marker.sequence === Number.MAX_SAFE_INTEGER) return 'blocked';
         marker.sequence = (marker.sequence ?? 0) + 1;
       }
       await store.write(env, marker);
