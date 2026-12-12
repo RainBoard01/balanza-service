@@ -186,7 +186,7 @@ begin
       '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Result := Code;
   // Una actualizacion ya revertida (o que no pudo revertirse) no se repite en DeinitializeSetup.
-  if (Phase = 'Upgrade') and ((Result = 29) or (Result = 30)) then
+  if (Phase = 'Upgrade') and ((Result = 29) or (Result = 30) or (Result = 40) or (Result = 41)) then
     Prepared := False;
 end;
 
@@ -231,6 +231,9 @@ begin
     37: Result := 'config.json falta o no es seguro (enlace, enlace fisico, mas de 64 KiB, JSON invalido o abierto para escritura). No se modifico nada.';
     38: Result := 'La migracion fallo despues de mover la carpeta. Se restauro la instalacion anterior y el servicio esta en ejecucion.';
     39: Result := 'La carpeta de instalacion contiene comillas, % o caracteres de control, que no se admiten. Elija otra carpeta.';
+    40: Result := 'La actualizacion fallo y se restauro la version anterior, pero el servicio no confirmo el arranque a tiempo o esta lento. El inicio automatico se conserva; revise BalanzaService en services.msc y los registros.';
+    41: Result := 'La actualizacion fallo y no se pudo restaurar la version anterior (falta la carpeta .old-<id>); se conserva la version nueva, que el ayudante creo y verifico. Revise el estado de BalanzaService y %ProgramData%\BalanzaService-backup\intent.txt.';
+    42: Result := 'No se pudo restaurar la version anterior de una actualizacion interrumpida. Por seguridad el inicio de BalanzaService se deshabilito, pero el servicio sigue en ejecucion. Un administrador debe revisar la carpeta de instalacion y las carpetas .old-<id> o .new-<id> y volver a ejecutar el instalador (docs/installer-upgrade.md).';
   else
     Result := 'No se pudo completar la operacion sobre BalanzaService.';
   end;
