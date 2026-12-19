@@ -125,6 +125,11 @@ function makeStore(fixtures, journal, latency) {
 
 // Sequence jump after a 409 to discover without a code (see update).
 const resync = 1000;
+// D9 (T9c): the real path reserves report sequences in blocks: the stored
+// sequence is a ceiling written before any of them is used, so a restart (or a
+// lost write) continues above it. Gaps are allowed (BE-03); one store write per
+// block instead of one powershell.exe per 10 s cycle.
+const reserveBlock = 100;
 // F2: an unchanged state is logged again after an hour (online never).
 const remind = 60 * 60000;
 const stateLevels = { online: 'info', offline: 'warn', unlinked: 'warn', relink: 'warn', blocked: 'error' };
@@ -157,6 +162,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     hostname = 'simulator';
   }
   const journal = real ? configured : synthetic?.journal;
+  const block = real ? reserveBlock : 1;
   journal?.attach(log);
   const processors = new Map();
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
@@ -166,6 +172,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   let timer;
   let pollTimer;
   let shutdown;
+  // D9: a drain cut by a cycle (X5, or the inventory it withdrew) resumes as
+  // soon as that cycle ends instead of at the next 15 s poll.
+  let cut = false;
+  const cycling = [];
 
   function connection([env, origin]) {
     let running;
@@ -177,6 +187,8 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     let session;
     let rejected;
     let profile;
+    // D9: the last sequence used under the stored ceiling of this registration.
+    let used;
     // L58-2: the backend environment named by the last online heartbeat.
     let environment = null;
     let gate;
@@ -282,10 +294,21 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       // Reserve the sequence before IO, credential included. Gaps are safe.
       // Without a report due nothing is written. L58-2: only after a heartbeat
       // named an allowed environment (so not in the first cycle of a process).
+      // D9: written only when the next sequence passes the stored ceiling.
+      const scope = `${registration.agentId}:${registration.sessionGeneration}`;
+      async function reserve(sequence) {
+        const ceiling = Math.min(sequence + block - 1, Number.MAX_SAFE_INTEGER);
+        await store.write(env, { ...marker, sequence: ceiling, registration });
+        used = { scope, ceiling, sequence };
+        marker.sequence = sequence;
+      }
       const due = allowedHere() && inventory.due();
       if (due) {
-        marker.sequence = (marker.sequence ?? 0) + 1;
-        await store.write(env, { ...marker, registration });
+        const stored = marker.sequence ?? 0;
+        const last = used?.scope === scope && used.ceiling === stored ? used.sequence : stored;
+        if (last < stored) {
+          used.sequence = marker.sequence = last + 1;
+        } else await reserve(last + 1);
       }
       session = registration;
       const state = await heartbeat(registration);
@@ -306,7 +329,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         marker.sequence = Math.min(Math.max(marker.sequence, last), Number.MAX_SAFE_INTEGER);
         log('warn', 'inventory.sequence', { env, reason: result.stale === null ? 'fallback' : 'stale', count: marker.sequence });
         result = null;
-        await store.write(env, { ...marker, registration });
+        await reserve(marker.sequence);
       } else if (result) journal?.quarantine(env, result.observed);
       if (state === 'online' && !shutdown && allowedHere() && await resolve(registration) === 'relink') return reject('attempts');
       if (!shutdown) inventory.publish(result);
@@ -440,11 +463,16 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         }).catch(() => 'blocked').finally(() => {
           active.delete(running);
           running = undefined;
+          if (cut && pollTimer && !shutdown) {
+            cut = false;
+            poll().catch(() => {});
+          }
         });
         active.add(running);
       }
       return running.then(state => [env, state]);
     }
+    cycling.push(() => !!(running || deferred));
     return cycle;
   }
 
@@ -452,6 +480,12 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   const scheduler = require('./scheduler').createScheduler({
     journal, inventories, processors, stopping: () => !!shutdown, trainingPhysicalEnabled,
   });
+  async function poll() {
+    const results = await scheduler.poll();
+    // A poll meeting a cycle finds its inventory withdrawn: nothing to claim.
+    if (cycling.some(busy => busy())) cut = true;
+    return results;
+  }
   async function tick() {
     if (shutdown) return Object.fromEntries(profiles.map(([env]) => [env, 'blocked']));
     return Object.fromEntries(await Promise.all(connections.map(run => run())));
@@ -459,6 +493,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   return {
     tick,
     ...scheduler,
+    poll,
     bindings(env) { return shutdown ? new Map() : inventories.get(env)?.bindings() ?? new Map(); },
     start() {
       if (shutdown && active.size) return tick();
@@ -466,9 +501,9 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       try { journal?.mark(false); } catch { /* closed: every attempt blocks */ }
       if (!timer) timer = setInterval(tick, 10000);
       if (!processors.size || pollTimer) return tick();
-      pollTimer = setInterval(scheduler.poll, 15000);
+      pollTimer = setInterval(poll, 15000);
       return tick().then(async states => {
-        await scheduler.poll();
+        await poll();
         return states;
       });
     },

@@ -159,7 +159,11 @@ un `fail` respondido `failed`) pide el siguiente enseguida, ronda tras ronda,
 hasta un 204 o cualquier otro resultado (un `fail` respondido `queued` vuelve a
 la cola del mismo trabajo y espera el poll siguiente; también los vetos de
 reloj, los errores y los bloqueos cortan). Un ciclo de inventario pendiente
-corta el vaciado (X5 bloquea intentos nuevos) y el poll siguiente lo retoma.
+corta el vaciado (X5 bloquea intentos nuevos, y un ciclo en curso retira el
+inventario); D9 (T9c): apenas termina ese ciclo se lanza otro `poll()`, sin
+esperar el temporizador de 15 s (antes una tanda de 10 tardaba 17–25 s en la
+PC). El hueco de heartbeat no cambia: el vaciado retomado vuelve a ceder al
+ciclo siguiente.
 Mientras capacitación vacía su cola, cada ronda vuelve a preguntar primero a
 todas las impresoras de producción. Diez trabajos en una impresora terminan en
 una sola ronda de `poll()`; con trabajos continuos en dos impresoras el mayor

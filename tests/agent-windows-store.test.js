@@ -22,8 +22,10 @@ function fakeStore(t, replies) {
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
   process.env.SystemRoot = 'C:\\Windows';
   const calls = [];
+  const commands = [];
   t.mock.method(childProcess, 'execFile', (file, args, options, callback) => {
     assert.match(file, /WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/, 'Windows PowerShell 5.1, never pwsh');
+    commands.push([file, ...args]);
     return { stdin: { on() {}, end(input) {
       const request = JSON.parse(input);
       calls.push(request);
@@ -43,7 +45,7 @@ function fakeStore(t, replies) {
     if (systemRoot === undefined) delete process.env.SystemRoot;
     else process.env.SystemRoot = systemRoot;
   });
-  return { store, calls };
+  return { store, calls, commands };
 }
 
 test('windows store: empty stdout (Windows PowerShell 5.1 and $null) fails closed with STORE_EMPTY_OUTPUT', async t => {
@@ -214,4 +216,160 @@ test('agent: blocked and relink name their reason', async t => {
   const { agent, entries } = agentOn(identity, heartbeat);
   assert.deepEqual(await agent.tick(), { production: 'blocked' });
   assert.deepEqual(entries, [state('error', 'blocked', { reason: 'identity' })]);
+});
+
+// D9 (T9c): profile-store.ps1 travels as -EncodedCommand. Windows refuses a
+// command line over 32,767 characters; the full script already encodes to
+// ~28,000. Comment-only lines and indentation are dropped before encoding.
+test('D9: the store command line stays below 25,000 characters, and dropping comments keeps the script', async t => {
+  const fs = require('node:fs');
+  const source = fs.readFileSync(require.resolve('../src/agent/profile-store.ps1'), 'utf8');
+  // What makes dropping lines and indentation safe: no here-string, no line continuation.
+  assert.doesNotMatch(source, /@['"]\s*$/m);
+  assert.doesNotMatch(source, /`\s*$/m);
+  const windows = process.platform === 'win32';
+  const { store, commands } = fakeStore(t, { read: 'null' });
+  await store.read('production');
+  const command = commands[0];
+  assert.deepEqual(command.slice(1, -1), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand']);
+  const length = command.join(' ').length;
+  t.diagnostic(`command line ${length} characters`);
+  assert.ok(length < 25000, `command line ${length} characters`);
+  const sent = Buffer.from(command.at(-1), 'base64').toString('utf16le');
+  assert.ok(sent.includes('function Assert-Service {') && !/^\s*#/m.test(sent));
+  if (!windows) {
+    t.diagnostic('Structural check only; the PowerShell 5.1 token comparison runs on Windows');
+    return;
+  }
+  // Windows: the PowerShell 5.1 parser sees the same tokens, comments and line breaks aside.
+  const { mkdtempSync, writeFileSync, rmSync } = fs;
+  const { join } = require('node:path');
+  const scratch = mkdtempSync(join(require('node:os').tmpdir(), 'store-compact-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  writeFileSync(join(scratch, 'full.ps1'), source);
+  writeFileSync(join(scratch, 'sent.ps1'), sent);
+  const script = `$ErrorActionPreference = 'Stop'
+    foreach ($name in 'full.ps1', 'sent.ps1') {
+      $tokens = $null; $errors = $null
+      [void][Management.Automation.Language.Parser]::ParseFile((Join-Path '${scratch}' $name), [ref]$tokens, [ref]$errors)
+      if ($errors.Count) { throw 'parse' }
+      ($tokens | Where-Object { 'Comment', 'NewLine', 'EndOfInput' -notcontains $_.Kind } | ForEach-Object { "$($_.Kind) $($_.Text)" }) -join "\`n"
+      '-----'
+    }`;
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const output = childProcess.execFileSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')]).toString().replace(/\r/g, '');
+  const [full, compact] = output.split('-----\n');
+  assert.ok(full.split('\n').length > 1000, 'tokens read');
+  assert.equal(compact, full);
+});
+
+// D9: in memory after the first read; read again after a failed write or a
+// rejection. An inbox is taken only when its file exists (any doubt asks
+// PowerShell); the profile cache never serves another environment.
+test('D9: cached store reads once, re-reads after a failed write or a rejection, takes only an existing inbox', async t => {
+  const profile = { env: 'production', origin, installationId, registration, sequence: 4 };
+  const replies = {
+    journal: JSON.stringify({ directory: 'C:\\ProgramData\\TrazamarAgent\\journal', key: 'k' }),
+    read: () => JSON.stringify(profile), take: 'null', write: 'true',
+  };
+  const { store, calls } = fakeStore(t, replies);
+  let inbox = 'ENOENT';
+  const stats = [];
+  const cached = store.cached({ stat: async file => {
+    stats.push(file);
+    if (inbox) throw Object.assign(Error('stat'), { code: inbox });
+    return {};
+  } });
+  const operations = () => calls.splice(0).map(call => `${call.operation}:${call.env ?? ''}`);
+  assert.equal(await cached.take('production'), null);
+  assert.deepEqual(operations(), ['take:production'], 'agent folder unknown: PowerShell decides');
+  await cached.journal();
+  operations();
+  assert.deepEqual(await cached.read('production'), profile);
+  const copy = await cached.read('production');
+  copy.sequence = 99;
+  assert.deepEqual(await cached.read('production'), profile, 'a returned copy never changes the cache');
+  assert.equal(await cached.take('production'), null);
+  assert.deepEqual(stats, ['C:\\ProgramData\\TrazamarAgent\\production.inbox']);
+  assert.deepEqual(operations(), ['read:production']);
+  for (const code of [undefined, 'EPERM']) {
+    inbox = code;
+    assert.equal(await cached.take('training'), null);
+  }
+  assert.deepEqual(operations(), ['take:training', 'take:training'], 'an existing file or a doubt asks PowerShell');
+  inbox = 'ENOENT';
+  const next = { ...profile, sequence: 104, extra: undefined };
+  assert.equal(await cached.write('production', next), true);
+  assert.deepEqual(await cached.read('production'), { ...profile, sequence: 104 }, 'what a read would return');
+  assert.deepEqual(operations(), ['write:production']);
+  replies.write = null;
+  await assert.rejects(cached.write('production', profile), { code: 'STORE_UNAVAILABLE' });
+  assert.deepEqual(await cached.read('production'), profile);
+  replies.write = 'true';
+  await cached.write('production', { env: 'production', origin, installationId, revoked: 'heartbeat' });
+  await cached.read('production');
+  await cached.read('training');
+  assert.deepEqual(operations(), ['write:production', 'read:production', 'write:production', 'read:production',
+    'read:training']);
+});
+
+// D9 (T9c): each 10 s cycle spawned 3 powershell.exe (read, take, sequence
+// write; ~4.4 s on Windows PowerShell 5.1). Now a normal online cycle spawns
+// none: the profile is in memory, the inbox file is absent and the report
+// sequence comes from a reserved block. A restart continues above the block.
+test('D9: real path: a normal online cycle spawns no PowerShell; sequences stay above every reservation', async t => {
+  const fs = require('node:fs');
+  const { join } = require('node:path');
+  const { createRuntime } = require('../src/agent/runtime');
+  const platform = process.platform;
+  const base = fs.mkdtempSync(join(fs.realpathSync(require('node:os').tmpdir()), 'store-cycle-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const directory = join(base, 'TrazamarAgent', 'journal');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(base, 'TrazamarAgent'), 0o700);
+  let disk = { env: 'production', origin, installationId, registration };
+  const written = [];
+  const { store, calls } = fakeStore(t, {
+    journal: JSON.stringify({ directory, key: Buffer.alloc(32, 7).toString('base64') }),
+    identity: JSON.stringify(installationId), read: () => JSON.stringify(disk), take: 'null',
+    write: ({ value }) => { disk = value; written.push(value.sequence); return 'true'; },
+  });
+  const printerId = randomUUID();
+  const sequences = [];
+  const request = async (url, { body }) => {
+    const data = JSON.parse(body);
+    if (url.endsWith('/heartbeat')) {
+      return Response.json({ sessionGeneration: 1, lastHeartbeatAt: new Date().toISOString(), environmentId: 'pruebas' });
+    }
+    assert.ok(url.endsWith('/discover'), url);
+    // Reserved durably before use, and never reused.
+    assert.ok(data.sequence <= Math.max(...written) && data.sequence > (sequences.at(-1) ?? 0), `sequence ${data.sequence}`);
+    sequences.push(data.sequence);
+    return Response.json({ sessionGeneration: 1, sequence: data.sequence,
+      devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }] });
+  };
+  const config = { enabled: true, adapter: 'simulator', origins: { production: origin }, simulatorAllowedEnvironments: ['pruebas'] };
+  const stat = async () => { throw Object.assign(Error('stat'), { code: 'ENOENT' }); };
+  const perCycle = [];
+  for (let run = 0; run < 2; run++) {
+    const agent = await createRuntime({ config, store: store.cached({ stat }), request, platform, probe: () => true, logger: () => {} });
+    try {
+      for (let i = 0; i < 12; i++) {
+        calls.length = 0;
+        assert.deepEqual(await agent.tick(), { production: 'online' });
+        perCycle.push(calls.map(call => call.operation).join('+') || '0');
+      }
+      assert.equal(agent.bindings('production').size, 1);
+    } finally {
+      await agent.stop();
+      agent.close();
+    }
+  }
+  t.diagnostic(`PowerShell per cycle: ${perCycle.join(' ')}`);
+  // Startup cycle: identity and read; second cycle: the block; then nothing.
+  const run = ['identity+read', 'write', ...Array(10).fill('0')];
+  assert.deepEqual(perCycle, [...run, ...run]);
+  assert.deepEqual(written, [100, 200]);
+  assert.deepEqual(sequences, [...Array.from({ length: 11 }, (_, i) => i + 1), ...Array.from({ length: 11 }, (_, i) => i + 101)]);
 });

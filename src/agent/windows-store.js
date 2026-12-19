@@ -1,13 +1,20 @@
 'use strict';
 
 const { execFile, execFileSync } = require('node:child_process');
-const { readFile } = require('node:fs/promises');
+const { readFile, stat: statFile } = require('node:fs/promises');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 
 const shell = () => path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+// D9: comment-only lines and indentation are dropped before encoding, so the
+// command line stays far below Windows' 32,767 characters (the full script
+// encodes to ~28,000). Valid because profile-store.ps1 has no here-string or
+// multi-line literal (tests/agent-windows-store.test.js checks both, and on
+// Windows that the PowerShell 5.1 tokens are unchanged).
+const compact = script => script.split(/\r?\n/).filter(line => !/^\s*#/.test(line))
+  .map(line => line.trimStart()).join('\n');
 const encoded = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-  Buffer.from(script, 'utf16le').toString('base64')];
+  Buffer.from(compact(script), 'utf16le').toString('base64')];
 
 // T9a: profile-store.ps1 answers exit 0 and exactly one JSON value (`null`
 // for a missing profile or inbox). Anything else fails closed with a code the
@@ -48,7 +55,50 @@ function aclProbe(directory) {
   } catch { return false; }
 }
 
+// D9 (T9c): one powershell.exe per operation costs ~1.4 s on Windows
+// PowerShell 5.1. The agent is the only writer of its profiles, so a profile is
+// read once and then served from memory; a failed write or a rejection drops it
+// and the next read asks PowerShell again (a restart starts empty). An inbox is
+// taken only when Node sees its file in the agent folder (learned from
+// `journal`): ENOENT skips the call, anything else asks PowerShell, which keeps
+// every check. Node never reads the inbox itself.
+function cached({ store = module.exports, stat = statFile } = {}) {
+  const profiles = new Map();
+  let root;
+  return {
+    identity: () => store.identity(),
+    async journal() {
+      root = undefined;
+      const result = await store.journal();
+      const directory = result?.directory;
+      if (typeof directory === 'string' && path.win32.isAbsolute(directory) && path.win32.basename(directory) === 'journal') {
+        root = path.win32.dirname(directory);
+      }
+      return result;
+    },
+    async read(env) {
+      if (!profiles.has(env)) profiles.set(env, JSON.stringify(await store.read(env)) ?? 'null');
+      return JSON.parse(profiles.get(env));
+    },
+    async take(env) {
+      if (root && ['production', 'training'].includes(env)) {
+        try { await stat(path.win32.join(root, `${env}.inbox`)); }
+        catch (error) { if (error?.code === 'ENOENT') return null; }
+      }
+      return store.take(env);
+    },
+    async write(env, value) {
+      profiles.delete(env);
+      const result = await store.write(env, value);
+      // What a read returns after this write: the same JSON.
+      if (!value?.revoked) profiles.set(env, JSON.stringify(value));
+      return result;
+    },
+  };
+}
+
 module.exports = {
+  cached,
   identity: () => invoke('identity'),
   read: env => invoke('read', env),
   take: env => invoke('take', env),

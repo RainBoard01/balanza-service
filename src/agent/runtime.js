@@ -10,7 +10,9 @@ const { createSimulator } = require('../printing/simulator');
 const windowsStore = require('./windows-store');
 const { createAgent } = require('./index');
 
-async function createRuntime({ config, env = process.env, logger, store = windowsStore, request = globalThis.fetch,
+// D9: the default store keeps profiles in memory and checks the inbox file
+// before asking PowerShell (windows-store.js `cached`).
+async function createRuntime({ config, env = process.env, logger, store = windowsStore.cached(), request = globalThis.fetch,
   platform = process.platform, probe = windowsStore.aclProbe }) {
   const settings = parseAgentConfig(config);
   const { directory, key: encoded } = await store.journal() ?? {};

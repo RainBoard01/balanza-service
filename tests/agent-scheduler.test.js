@@ -32,7 +32,7 @@ function setup(t) {
   });
   return async ({ production = [printerId], trainees = [trainId], sequence = 1, generations = [],
     productionSequence = sequence, devices = [first], prod = {}, train = {}, faults = [], start = false, logger,
-    physical } = {}) => {
+    physical, latency } = {}) => {
     store?.close();
     const profiles = {};
     const origins = {};
@@ -56,7 +56,7 @@ function setup(t) {
     profile('production', origin, production, prod);
     const request = scriptedTransport(scripts);
     const adapter = createSimulator({ devices, faults });
-    store = simulationStore(profiles, { directory, key, ...durable });
+    store = simulationStore(profiles, { directory, key, ...durable, latency });
     const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger,
       trainingPhysicalEnabled: physical });
     if (start) await agent.start();
@@ -903,6 +903,41 @@ test('D3: continuous jobs on two printers drain and keep heartbeat gaps within 2
   assert.ok(Math.max(...gaps) <= 25000, `heartbeat gaps ${gaps}`);
   // One job per printer per 15 s poll would be at most 18 in 120 s.
   assert.ok(adapter.sendCount() >= 40, `sends ${adapter.sendCount()}`);
+});
+
+// D9 (T9c): a drain cut by a cycle (X5: a deferred cycle admits no attempt,
+// and a running one withdraws the inventory) waited for the next 15 s poll; 10
+// jobs took 17-25 s on the PC. It resumes as soon as that cycle ends. Store
+// operations take 1 s, like a slow PowerShell (3 per cycle).
+for (const [name, lead, first, window] of [
+  // The poll at 30 s meets the cycle the 30 s tick started.
+  ['a poll meeting a running cycle', [{ status: 204 }, { status: 204 }], {}, [30000, 36000]],
+  // The first job (claimed at 15 s, 6 s reply) defers the 20 s cycle (21-24 s).
+  ['a job deferring the cycle', [{ status: 204 }], { delay: 6000 }, [21000, 27000]],
+]) test(`D9: a drain cut by ${name} resumes when the cycle ends, not at the next poll`, async t => {
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  const jobs = queue(printerId, 10);
+  const [job, ...claims] = jobs[`claim:${printerId}`];
+  const prod = { ...jobs, [`claim:${printerId}`]: [...lead, { ...job, ...first }, ...claims],
+    discover: Array.from({ length: 10 }, (_, i) => ({ body: { sessionGeneration: 1, sequence: i + 1,
+      devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }] } })) };
+  const { agent, adapter } = await setup(t)({ trainees: null, prod, latency: 1000 });
+  const clock = virtualTimers(t, flush);
+  const sent = [];
+  const json = Response.json;
+  t.mock.method(Response, 'json', (body, init) => {
+    if (body.status === 'simulated') sent.push(clock.now());
+    return json(body, init);
+  });
+  agent.start();
+  await flush();
+  await clock.advance(window[1] + 3000);
+  t.diagnostic(`sends at ${sent.map(at => at / 1000)} s`);
+  assert.equal(adapter.sendCount(), 10, `sends at ${sent}`);
+  assert.ok(sent[0] >= window[0] && sent.at(-1) < window[1], `sends at ${sent}`);
+  const stopped = agent.stop();
+  await clock.advance(20000);
+  assert.equal(await stopped, true);
 });
 
 // A-018.6: structured events, never a payload, token or credential.

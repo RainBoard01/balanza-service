@@ -77,6 +77,21 @@ un entorno de la lista. En cualquier otro caso el perfil solo envía heartbeats:
 - cambio de entorno entre heartbeats: se cierra en ese mismo ciclo (bindings
   descartados, ningún recibo pendiente se reenvía, ninguna consulta).
 
+Almacén por defecto (D9, T9c): `windows-store.cached()`. Lee cada perfil una
+vez y luego lo sirve de memoria (el agente es el único que lo escribe); una
+escritura fallida o un rechazo lo descartan y el ciclo siguiente vuelve a leer;
+un reinicio empieza vacío. La entrega (`<perfil>.inbox`) solo se pide a
+PowerShell si Node ve el archivo en la carpeta del agente (la carpeta sale de la
+operación `journal`); con `ENOENT` no se lanza nada, ante cualquier otra duda
+decide PowerShell con todas sus comprobaciones. Con la reserva de secuencia por
+bloques, un ciclo normal en línea no lanza ningún `powershell.exe` (antes 3,
+~4,4 s por ciclo en Windows PowerShell 5.1). `profile-store.ps1` sigue yendo
+por `-EncodedCommand`, sin las líneas de comentario ni la sangría (~21 900
+caracteres en vez de ~28 000; límite de Windows 32 767; una prueba falla sobre
+25 000). No se pasa a `-File`: dependería de la directiva de ejecución
+(`-ExecutionPolicy Bypass` no vale contra una directiva de grupo), que no rige
+para `-EncodedCommand`.
+
 La reserva de secuencia se hace antes de cualquier solicitud del ciclo, así que
 el primer inventario de un proceso sale en el segundo ciclo (unos 10 s), una vez
 conocido el entorno. Cada cambio de estado de la barrera se registra una vez:
