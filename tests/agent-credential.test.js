@@ -12,7 +12,7 @@ const { join } = require('node:path');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { createAgent, simulationStore, scriptedTransport } = require('../src/agent');
 const { createSimulator } = require('../src/printing/simulator');
-const { registration, printerId, zplPayload, origin } = require('./fixtures/printing/restart');
+const { registration, printerId, zplPayload, origin, durable } = require('./fixtures/printing/restart');
 
 const device = { nativeId: 'sim:1', serial: 'SIM-001', status: 'ready' };
 const agentToken = 'p'.repeat(43);
@@ -33,7 +33,7 @@ function work() {
 function setup(t, { latency, failWrite, prod = work() } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'credential-'));
   const store = simulationStore({ production: { origin, registration: { ...registration, agentToken }, failWrite } },
-    { directory, key: randomBytes(32), durable: true, latency });
+    { directory, key: randomBytes(32), ...durable, latency });
   t.after(() => {
     store.close();
     rmSync(directory, { recursive: true, force: true });
@@ -69,7 +69,7 @@ test('with an asynchronous store a code exchange continues the stored report seq
   const key = randomBytes(32);
   const session = { ...registration, agentToken };
   const open = profile => simulationStore({ production: { origin, ...profile } },
-    { directory, key, durable: true, latency: 5 });
+    { directory, key, ...durable, latency: 5 });
   const run = async (store, routes) => {
     const request = scriptedTransport({ [origin]: { agentToken,
       heartbeat: { body: { sessionGeneration: 1, lastHeartbeatAt: new Date().toISOString() } },
@@ -116,7 +116,7 @@ test('after a rejection no concurrent attempt uses the credential again', async 
   const claim = { ...peer.claim.body, printerId: secondId };
   const directory = mkdtempSync(join(tmpdir(), 'credential-'));
   const store = simulationStore({ production: { origin, registration: { ...registration, agentToken }, failWrite: 'reject' } },
-    { directory, key: randomBytes(32), durable: true });
+    { directory, key: randomBytes(32), ...durable });
   t.after(() => {
     store.close();
     rmSync(directory, { recursive: true, force: true });

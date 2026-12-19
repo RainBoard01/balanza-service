@@ -10,7 +10,7 @@ const { join } = require('node:path');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { createAgent, simulationStore, scriptedTransport } = require('../src/agent');
 const { createSimulator } = require('../src/printing/simulator');
-const { registration, printerId, zplPayload, origin } = require('./fixtures/printing/restart');
+const { registration, printerId, zplPayload, origin, durable } = require('./fixtures/printing/restart');
 
 const training = 'https://training.test';
 const trainId = randomUUID();
@@ -75,7 +75,7 @@ function setup(t) {
     profile('production', origin, production, prod);
     const request = scriptedTransport(scripts);
     const adapter = createSimulator({ devices: [device] });
-    store = simulationStore(profiles, { directory, key, durable: true });
+    store = simulationStore(profiles, { directory, key, ...durable });
     const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger });
     const states = await agent.tick();
     const routes = () => request.history().map(row => (row.url.startsWith(origin) ? 'prod:' : 'train:') +
@@ -217,22 +217,22 @@ test('a quarantined receipt clears only when BE04 shows the attempt resolved', a
   assert.ok(!JSON.stringify(entries).includes('c'.repeat(43)));
 });
 
-test('training residue on a shared serial blocks production until the training backend resolves it', async t => {
+// Z1: simulated training residue never blocks production on a shared serial;
+// it blocks only its own training printer until the training backend resolves it.
+test('simulated training residue blocks only training until the training backend resolves it', async t => {
   const open = setup(t);
   const w = work(trainId);
   const first = await open({ production: null, trainee: trainId, train: w.routes });
   assert.equal(await first.agent.processOne('training', trainId), 'uncertain');
   const waiting = await open({ sequence: 2, productionSequence: 1, trainee: trainId,
     train: { attempts: answer(w, [item(w)]) } });
-  assert.ok(waiting.agent.bindings('production').has(printerId));
-  assert.equal(await waiting.agent.processOne('production', printerId), 'blocked');
+  assert.equal(await waiting.agent.processOne('production', printerId), 'empty');
+  assert.equal(await waiting.agent.processOne('training', trainId), 'uncertain');
   assert.deepEqual(waiting.reads(), ['train:attempts']);
   const resolved = await open({ sequence: 3, productionSequence: 2, trainee: trainId,
     train: { attempts: confirmed(w) } });
   assert.deepEqual(resolved.reads(), ['train:attempts']);
-  // S2: simulated training runs on this PC too, once the serial is free.
   assert.equal(await resolved.agent.processOne('training', trainId), 'empty');
-  assert.equal(await resolved.agent.processOne('production', printerId), 'empty');
 });
 
 test('after a relink the new session of the same installation releases the old attempt', async t => {

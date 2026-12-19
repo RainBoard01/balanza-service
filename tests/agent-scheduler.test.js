@@ -12,7 +12,7 @@ const { createScheduler } = require('../src/agent/scheduler');
 const { processAttempt } = require('../src/agent/attempt');
 const { openJournal } = require('../src/agent/journal');
 const { createSimulator } = require('../src/printing/simulator');
-const { registration, printerId, zplPayload, origin } = require('./fixtures/printing/restart');
+const { registration, printerId, zplPayload, origin, durable } = require('./fixtures/printing/restart');
 
 const training = 'https://training.test';
 const trainId = randomUUID();
@@ -31,7 +31,8 @@ function setup(t) {
     rmSync(directory, { recursive: true, force: true });
   });
   return async ({ production = [printerId], trainees = [trainId], sequence = 1, generations = [],
-    productionSequence = sequence, devices = [first], prod = {}, train = {}, faults = [], start = false, logger } = {}) => {
+    productionSequence = sequence, devices = [first], prod = {}, train = {}, faults = [], start = false, logger,
+    physical } = {}) => {
     store?.close();
     const profiles = {};
     const origins = {};
@@ -55,8 +56,9 @@ function setup(t) {
     profile('production', origin, production, prod);
     const request = scriptedTransport(scripts);
     const adapter = createSimulator({ devices, faults });
-    store = simulationStore(profiles, { directory, key, durable: true });
-    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger });
+    store = simulationStore(profiles, { directory, key, ...durable });
+    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger,
+      trainingPhysicalEnabled: physical });
     if (start) await agent.start();
     else await agent.tick();
     return { agent, adapter, routes: () => jobRoutes(request.history()),
@@ -98,22 +100,79 @@ test('D20: a poll gives a shared serial to production first, then to training', 
   assert.equal(adapter.sendCount(), 2);
 });
 
-// Physical training (none exists yet: T8) only with TRAINING_PHYSICAL_ENABLED
-// and only where production is not configured and never registered.
+// A-029: training is physical (none exists yet: T8) only with
+// TRAINING_PHYSICAL_ENABLED exactly true and where production is not
+// configured and never registered; anything else is simulated (fail closed).
 for (const [name, options, expected] of [
-  ['no production, enabled', { enabled: true }, 'started'],
-  ['no production, disabled', {}, 'blocked'],
-  ['production configured', { enabled: true, configured: true }, 'blocked'],
-  ['production registered before', { enabled: true, registered: true }, 'blocked'],
-  ['simulated with production', { simulated: true, configured: true, registered: true }, 'started'],
-]) test(`physical training: ${name} -> ${expected}`, async () => {
+  ['no production, enabled', { enabled: true }, 'physical'],
+  ['no production, flag forgotten', {}, 'simulated'],
+  ['no production, flag truthy but not true', { enabled: 'true' }, 'simulated'],
+  ['production configured', { enabled: true, configured: true }, 'simulated'],
+  ['production registered before', { enabled: true, registered: true }, 'simulated'],
+]) test(`training with ${name} -> ${expected}`, async () => {
   const inventories = new Map([['training', { bindings: () => new Map([[trainId, { serial: 'SIM-001' }]]) }]]);
   if (options.configured) inventories.set('production', { bindings: () => new Map() });
   const journal = { pending: () => undefined, reserved: () => false, hasProduction: () => !!options.registered };
-  const processors = new Map([['training', (id, canStart) => (canStart() ? 'started' : 'blocked')]]);
+  const processors = new Map([['training', (id, canStart, simulated) =>
+    (canStart() ? (simulated ? 'simulated' : 'physical') : 'blocked')]]);
   const scheduler = createScheduler({ journal, inventories, processors, stopping: () => false,
-    physicalTraining: !options.simulated, trainingPhysicalEnabled: !!options.enabled });
+    trainingPhysicalEnabled: options.enabled });
   assert.equal(await scheduler.processOne('training', trainId), expected);
+});
+
+// Z1 (JD-A-024, JD-B-012, R1-008): a simulated training record never touched the
+// printer. Whatever it is left as, production takes the shared serial at once.
+for (const [name, train, faults, state, next] of [
+  ['a lost ACK', { ack: { lost: true } }, [], 'pending', {}],
+  ['a 409 to its ACK (quarantined)', { ack: { status: 409 } }, [], 'quarantined', {}],
+  ['an uncertain send', {}, ['partial'], 'uncertain', {}],
+  ['an uncertain send, training profile removed', {}, ['partial'], 'uncertain', { trainees: null }],
+]) test(`simulated training left with ${name} never blocks production`, async t => {
+  const open = setup(t);
+  const job = work(trainId);
+  const initial = await open({ production: null, faults, train: { ...job, ...train } });
+  assert.equal(await initial.agent.processOne('training', trainId), state);
+  const later = await open({ prod: work(printerId), sequence: 2, productionSequence: 1, ...next });
+  assert.equal(await later.agent.processOne('production', printerId), 'simulated');
+  assert.equal(initial.adapter.sendCount() + later.adapter.sendCount(), 2);
+});
+
+// Physical training (opt-in, dedicated PC) keeps the reservation: its receipt is
+// reconciled before production takes the serial. A-029 with the real journal:
+// a production profile registered before keeps the same flag simulated.
+for (const [name, registeredBefore, expected] of [['physical training', false, 'blocked'],
+  ['the flag after production was registered', true, 'simulated']]) {
+  test(`training already sent with ${name}: production ${expected}`, async t => {
+    const open = setup(t);
+    if (registeredBefore) await open({ trainees: null });
+    const train = work(trainId);
+    const initial = await open({ production: null, physical: true, train: { ...train, ack: { lost: true } } });
+    assert.equal(await initial.agent.processOne('training', trainId), 'pending');
+    assert.equal(initial.adapter.sendCount(), 1);
+    const next = await open({ train, prod: work(printerId), physical: true, sequence: 2,
+      productionSequence: registeredBefore ? 2 : 1 });
+    assert.equal(await next.agent.processOne('production', printerId), expected);
+    if (expected === 'blocked') {
+      await next.agent.poll(); // production still waits; training reconciles
+      assert.deepEqual(next.routes(), ['train:ack']);
+      await next.agent.poll();
+    } else assert.equal(await next.agent.processOne('training', trainId), 'simulated');
+    assert.ok(next.routes().includes('train:ack'));
+    assert.deepEqual(next.routes().filter(route => route.startsWith('prod:')),
+      ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
+    assert.equal(next.adapter.sendCount(), 1);
+  });
+}
+
+// X4: an empty simulated training poll writes nothing; production still
+// reserves before its claim.
+test('an empty poll: no journal write for simulated training, two for production', async t => {
+  const { agent } = await setup(t)();
+  const renames = t.mock.method(fs, 'renameSync');
+  assert.equal(await agent.processOne('training', trainId), 'empty');
+  assert.equal(renames.mock.callCount(), 0);
+  assert.equal(await agent.processOne('production', printerId), 'empty');
+  assert.equal(renames.mock.callCount(), 2);
 });
 
 // R3-003/R4-3: the lease may lapse while the sending fence is published. C3:
@@ -255,6 +314,36 @@ for (const [name, aheads, expected] of [
   assert.equal(entries.some(entry => entry.event === 'attempt.backoff'), expected.includes('clockSkew'));
 });
 
+// JD-A-027: vetoes at claim time (a lease already lapsed on the server clock)
+// count toward the backoff too; a replayed receipt is never held by it.
+test('two claim-time vetoes hold new claims but never a receipt replay', async t => {
+  const [one, two, other] = [work(printerId, 'simulated', { lease: -5000 }), work(printerId, 'simulated', { lease: -5000 }),
+    work(secondId)];
+  const id = other.claim.body.id;
+  const prod = { [`claim:${printerId}`]: [one.claim, two.claim], [`claim:${secondId}`]: other.claim,
+    [`${id}/start`]: other.start, [`${id}/renew`]: other.renew, [`${id}/ack`]: [{ lost: true }, other.ack] };
+  const { agent, routes, adapter } = await setup(t)({ devices: [first, second], production: [printerId, secondId],
+    trainees: null, prod });
+  assert.equal(await agent.processOne('production', secondId), 'pending');
+  assert.equal(await agent.processOne('production', printerId), 'conflict');
+  assert.equal(await agent.processOne('production', printerId), 'conflict');
+  assert.equal(await agent.processOne('production', printerId), 'clockSkew');
+  assert.equal(await agent.processOne('production', secondId), 'simulated');
+  assert.equal(routes().filter(route => route === 'prod:claim').length, 3);
+  assert.equal(adapter.sendCount(), 1);
+});
+
+// JD-A-027 (M24): `failed` answers a fail receipt for good (e.g. the job's last
+// start); otherwise the printer would stay pending, replaying the receipt.
+test('a fail receipt answered failed ends the attempt and frees the printer', async t => {
+  const prod = work(printerId);
+  const { agent, adapter } = await setup(t)({ trainees: null, prod: { ...prod, claim: [prod.claim, { status: 204 }],
+    start: { status: 503 }, fail: { body: { ...prod.fail.body, status: 'failed' } } } });
+  assert.equal(await agent.processOne('production', printerId), 'failed');
+  assert.equal(await agent.processOne('production', printerId), 'empty');
+  assert.equal(adapter.sendCount(), 0);
+});
+
 // C5 (JD-A-004, JD-B-005): the veto is the earlier of the renew lease and the job expiry.
 for (const [name, options] of [['the job expiry', { expires: 5000 }], ['the renew lease, not the start lease', { renew: 5000 }]]) {
   for (const skew of [0, 31000, -60000]) {
@@ -380,12 +469,17 @@ test('poll replays a durable receipt for a printer missing from the inventory', 
   assert.equal(initial.adapter.sendCount() + gone.adapter.sendCount(), 1);
 });
 
-test('shared serial: concurrent calls never run two attempts or duplicate a claim', async t => {
-  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train: work(trainId) });
+// Z1: simulated training never holds the physical serial; production takes it
+// first and the claimed training job waits (same requestId) until it is free.
+test('shared serial: production goes first over a concurrent simulated training, never twice', async t => {
+  const train = work(trainId);
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train });
   assert.deepEqual(await Promise.all([agent.processOne('training', trainId), agent.processOne('production', printerId),
-    agent.processOne('production', printerId)]), ['simulated', 'blocked', 'blocked']);
-  assert.deepEqual(routes(), ['train:claim', 'train:start', 'train:renew', 'train:ack']);
-  assert.equal(adapter.sendCount(), 1);
+    agent.processOne('production', printerId)]), ['pending', 'simulated', 'blocked']);
+  assert.deepEqual(routes(), ['train:claim', 'prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
+  assert.equal(await agent.processOne('training', trainId), 'simulated');
+  assert.deepEqual(routes().slice(5), ['train:claim', 'train:start', 'train:renew', 'train:ack']);
+  assert.equal(adapter.sendCount(), 2);
 });
 
 // X1: BE-03 reports an offline printer without printer, same generation.
@@ -423,7 +517,7 @@ for (const [name, session, patch, expected] of [
   ['a new binding generation only', 1, { bindingGeneration: 2 }, 'simulated'],
 ]) test(`a recorded receipt under ${name}: ${expected}`, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'scheduler-'));
-  const journal = openJournal({ directory, key: randomBytes(32), durable: true });
+  const journal = openJournal({ directory, key: randomBytes(32), ...durable });
   t.after(() => {
     journal.close();
     rmSync(directory, { recursive: true, force: true });
@@ -475,22 +569,6 @@ test('different serials in one profile can both reserve before either finishes',
   assert.deepEqual(await Promise.all([agent.processOne('production', printerId),
     agent.processOne('production', secondId)]), ['empty', 'empty']);
   assert.deepEqual(routes(), ['prod:claim', 'prod:claim']);
-});
-
-test('training already sent: restart reconciles its exact receipt before production takes the serial', async t => {
-  const open = setup(t);
-  const train = work(trainId);
-  const initial = await open({ production: null, train: { ...train, ack: { lost: true } } });
-  assert.equal(await initial.agent.processOne('training', trainId), 'pending');
-  assert.equal(initial.adapter.sendCount(), 1);
-  const next = await open({ train, prod: work(printerId), sequence: 2, productionSequence: 1 });
-  assert.equal(await next.agent.processOne('production', printerId), 'blocked');
-  await next.agent.poll();
-  assert.deepEqual(next.routes(), ['train:ack']);
-  assert.equal(next.adapter.sendCount(), 0);
-  await next.agent.poll();
-  assert.deepEqual(next.routes().slice(1, 5), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
-  assert.equal(next.adapter.sendCount(), 1);
 });
 
 test('a peer rejection cannot be undone by the last concurrent response', async t => {

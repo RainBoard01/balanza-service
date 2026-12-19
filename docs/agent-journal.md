@@ -24,7 +24,14 @@ Se escribe un temporal exclusivo, se sincroniza el archivo, se renombra en el
 mismo directorio y se sincroniza el directorio en POSIX. Windows no expone fsync
 de directorios en Node: allí un corte de energía puede devolver un snapshot
 anterior (por ejemplo `starting` aunque después se publicó `sending` y se llamó
-al simulador). Ver «Durabilidad y parada no limpia».
+al simulador). Ver «Durabilidad y parada no limpia». Por eso `durable` vale
+`false` en Windows y `durable: true` allí se rechaza al abrir, antes de tocar el
+disco, con «Diario durable no disponible en Windows.» (antes reintentaba el fsync
+del directorio unos 150 ms con el proceso detenido y cerraba el diario). Se
+eligió rechazar y no degradar en silencio: quien pide durabilidad se entera de
+que no la tiene; el valor por defecto ya aplica la regla de parada no limpia.
+Solo las pruebas pueden inyectar `flushDirectory` para ejercitar la recuperación
+POSIX en Windows (`durable` de `tests/fixtures/printing/restart.js`).
 En Windows un antivirus, el indexador o una copia de seguridad pueden tener el
 archivo abierto un instante: un `EPERM`, `EBUSY` o `EACCES` al sincronizar o al
 renombrar se reintenta hasta 4 veces (10, 20, 40 y 80 ms, como máximo 150 ms con
@@ -53,7 +60,10 @@ escribe alrededor de cada solicitud: un intento completo publica 5 veces
 (`claim`, `starting`, `sending`, `receipt` y el cierre; antes 13, con la barrera
 de credencial antes y después de cada una de las 4 solicitudes) y un ciclo de
 inventario 1 (la reserva de secuencia; antes 2), o ninguna si no corresponde
-inventario. La medición en Windows (L41) se hizo con la versión anterior:
+inventario. Un sondeo de capacitación simulada con la cola vacía no escribe
+nada (antes 2: reserva y cierre); su reserva se escribe recién cuando la
+respuesta del claim puede traer un trabajo (o se pierde), para repetir el mismo
+`requestId`. La medición en Windows (L41) se hizo con la versión anterior:
 repetirla con esta.
 
 Notas de Windows que quedan para T8 (el diario es solo de simulación):
@@ -73,8 +83,11 @@ Notas de Windows que quedan para T8 (el diario es solo de simulación):
 ## Durabilidad y parada no limpia (X2)
 
 `stop()` escribe una marca de parada limpia en el diario solo si todos los
-intentos terminaron (drenaje completo); `start()` la borra antes de admitir
-trabajo, y cada apertura del diario también. Donde el directorio no se puede
+intentos terminaron (drenaje completo) y nadie volvió a llamar a `start()`
+mientras tanto; `start()` la borra antes de admitir trabajo, y cada apertura del
+diario también. Si la marca no se puede escribir, `stop()` devuelve `false`.
+Cada una de estas reglas tiene una prueba de corte de luz (`durable: false`) que
+falla si se quita (Z2). Donde el directorio no se puede
 sincronizar (Windows, o `durable: false` en las pruebas), si la última parada no
 dejó la marca (caída, corte de energía, drenaje vencido, diario cerrado por un
 error de escritura), cada registro en `starting` se trata como posiblemente
@@ -144,15 +157,27 @@ siga, y la siguiente solicitud de cualquier otra serie ya no la usa. Antes de en
 en start se vuelve a comprobar la prioridad. Un intento iniciado tiene preferencia
 para conciliación sin envío, incluso tras reiniciar con otro UUID de impresora.
 
-Capacitación (S2, A-017): **la capacitación simulada corre en cualquier PC**,
-también en una con perfil de producción y sobre una serie compartida, porque un
-trabajo de capacitación siempre va al simulador y nunca al adaptador físico. La
-prioridad de producción (D20) se mantiene con las mismas reglas: producción
-primero en cada ronda, una serie por vez, un registro de producción en la serie
-bloquea el inicio de capacitación y se vuelve a comprobar antes de start.
-**La capacitación física** (todavía no existe adaptador físico, T8) solo con
-`TRAINING_PHYSICAL_ENABLED` (apagado) y solo en una instalación sin perfil de
-producción configurado ni registrado nunca en este diario: un 204 de BE04 puede
+Capacitación (S2, A-017, A-029): **la capacitación es simulada salvo que se pida
+lo contrario y se pueda**. Es física solo si `createAgent({ trainingPhysicalEnabled })`
+recibe exactamente `true` (refleja `TRAINING_PHYSICAL_ENABLED`, apagado) **y** la
+instalación no tiene perfil de producción configurado ni registrado nunca en
+este diario; el planificador lo deriva en cada intento y no hay otra forma de
+pedirlo, así que olvidar el interruptor nunca manda capacitación a una
+impresora de producción. La simulada corre en cualquier PC, también con perfil
+de producción y sobre una serie compartida, y nunca toca el adaptador físico.
+
+Z1 (JD-A-024, JD-B-012, R1-008): un intento de capacitación simulada queda
+marcado como tal en el diario y **nunca reserva la serie física**: no toma ni
+espera el candado de serie de producción, y ninguno de sus registros (ACK
+perdido, recibo en cuarentena por un 409, `uncertain`, perfil de capacitación
+quitado) bloquea a producción. Producción siempre toma la serie primero; la
+capacitación simulada sí espera a un registro de producción en la serie
+(se vuelve a comprobar antes de start) y su trabajo ya reclamado se retoma con
+el mismo `requestId`. Sus bloqueos solo afectan a su propia impresora de
+capacitación hasta la regla de resolución. **La capacitación física** (todavía
+no existe adaptador físico, T8) conserva las reglas de reserva: sus registros
+bloquean la serie para producción hasta conciliarse. Por qué solo sin
+producción: un 204 de BE04 puede
 significar cola ocupada y BE-03 responde impresora `null` con generación 0 para
 una serie que no puede vincular (duplicada o en conflicto), así que ninguna
 serie que producción informe recibe capacitación física. Omitir el perfil de
@@ -167,7 +192,7 @@ dispositivos sintéticos `sim:<número>`.
 2. `await agent.processOne(env, printerId)` procesa **un** intento bajo el binding
    de ese perfil. Primero reconcilia su entrada previa. `blocked` no autoriza IO;
    `pending` conserva la barrera para otro ciclo. Se aplica el mismo planificador
-   que en `poll()`. No hay vía de capacitación física.
+   que en `poll()`. No hay adaptador de capacitación física (T8).
 3. Antes de claim se confirma `requestId`; si se pierde la respuesta solo se
    repite ese claim. Se comprueban modo, hash, identidad, copias y plazos. Los
    plazos de BE04 (`expiresAt`, `leaseUntil`) son de su reloj y nunca se comparan
@@ -228,8 +253,8 @@ en disco antes de la llamada que la sigue.
 | `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, la serie bajo otra impresora, otra serie en el puerto, serie ambigua o en conflicto, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
 
 Un bloqueo `uncertain` o `quarantined` impide reservas para su impresora y su
-serie en ambos entornos (D20), incluido un residuo de capacitación sobre una
-serie compartida con producción.
+serie en ambos entornos (D20), salvo un residuo de capacitación simulada, que
+nunca bloquea a producción (Z1). Un residuo de capacitación física sí.
 
 ## Regla de resolución (U2)
 
@@ -262,8 +287,9 @@ así que las entradas viejas siguen la misma regla. Límites y acción del opera
   liberan.
 - Si BE04 responde `found: false` para un intento (base restaurada, otro
   entorno), la entrada no se libera.
-- Si se quitó el perfil de capacitación, sus residuos no se pueden consultar y
-  siguen bloqueando esa serie también para producción.
+- Si se quitó el perfil de capacitación, sus residuos no se pueden consultar:
+  los de capacitación simulada ya no afectan a producción (Z1, R1-008); los de
+  capacitación física siguen bloqueando esa serie también para producción.
 
 En esos casos, primero verificar en la impresora y en Trazamar qué se imprimió;
 luego volver a configurar el perfil que falta para que la regla lo resuelva o,
@@ -278,6 +304,7 @@ conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`),
 `attempt.start`, `attempt.send` (`outcome`), `attempt.receipt` (`action`,
 `http` o `status`), `attempt.veto` (`reason`: `expired`, `lease`, `deadline` u
 `ownership`), `attempt.backoff`, `attempt.drop`, `attempt.quarantine`,
+`inventory.sequence` (`count`: el salto de secuencia tras un 409 al inventario),
 `journal.quarantine` y `journal.drop` (`reason`: `session`, `device`,
 `ambiguous` o `generation`), `journal.release`, `journal.recover` y
 `journal.error` (`code`). Solo pasan los campos `env`, `printerId`, `jobId`,

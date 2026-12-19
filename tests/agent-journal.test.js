@@ -12,13 +12,13 @@ const { randomBytes } = require('node:crypto');
 const { simulationStore, loopbackTransport, createAgent, scriptedTransport } = require('../src/agent');
 const { openJournal } = require('../src/agent/journal');
 const { createLog } = require('../src/agent/log');
-const { run, printerId, proof, registration, zplPayload, origin } = require('./fixtures/printing/restart');
+const { run, printerId, proof, registration, zplPayload, origin, durable } = require('./fixtures/printing/restart');
 
 function sandbox(t) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-journal-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   // Recovery differs where the directory cannot be flushed (X2): be explicit.
-  return { directory, key: randomBytes(32), durable: true };
+  return { directory, key: randomBytes(32), ...durable };
 }
 
 function child(options, scenario, sequence) {
@@ -242,6 +242,55 @@ for (const [middle, routes, state] of [['idle', ['heartbeat', 'discover', 'fail'
     assert.equal(next.sends, 0);
   });
 }
+
+// Z2 (JD-A-025, JD-B-013): the clean mark exists only between a drained stop
+// and the next start or open. Each case leaves `starting` after a stop that was
+// not clean; without a directory flush it is reported uncertain, never failed.
+for (const [name, steps] of [
+  ['start() after a clean stop clears the mark', [['resumedCrash', 1]]],
+  ['a start() racing the clean stop never sees it written', [['restartRace', 1]]],
+  ['opening the journal clears the mark', [['idle', 1], ['crashLater', 2]]],
+]) test(`Z2: ${name}`, t => {
+  const options = { ...sandbox(t), durable: false };
+  let sequence = 0;
+  for (const [scenario, reports] of steps) {
+    const result = child(options, scenario, sequence + 1);
+    sequence += reports + (['resumedCrash', 'restartRace'].includes(scenario) ? 1 : 0);
+    if (scenario !== 'idle') assert.deepEqual(result, { sends: 0 });
+  }
+  const next = child(options, 'crashStarting', sequence + 1);
+  assert.equal(next.result, 'uncertain');
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'uncertain']);
+  assert.equal(next.sends, 0);
+});
+
+test('Z2: a stop that times out writes no clean mark', t => {
+  const options = { ...sandbox(t), durable: false };
+  assert.deepEqual(child(options, 'stuckStop', 1), { stopped: false, sends: 0 });
+  const next = child(options, 'crashStarting', 2);
+  assert.equal(next.result, 'uncertain');
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'uncertain']);
+});
+
+test('Z2: stop() returns false when the clean mark cannot be written', async t => {
+  const store = simulationStore({ production: { origin, registration } }, { ...sandbox(t), durable: false });
+  t.after(() => store.close());
+  const agent = createAgent({ store, origins: { production: origin }, request: scriptedTransport({}) });
+  t.mock.method(fs, 'renameSync', () => { throw Object.assign(Error('ENOSPC'), { code: 'ENOSPC' }); });
+  assert.equal(await agent.stop(), false);
+});
+
+// L48: Windows cannot fsync a directory; asking for durability there is refused
+// at once, before any IO, instead of a blocking retry and a closed journal.
+test('durable: true on Windows is refused before any IO', t => {
+  const { directory, key } = sandbox(t);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    assert.throws(() => openJournal({ directory, key, durable: true }), /durable no disponible en Windows/);
+  } finally { Object.defineProperty(process, 'platform', platform); }
+  assert.deepEqual(readdirSync(directory), []);
+});
 
 test('without a directory flush, an in-process interruption stays definitelyNotSent', t => {
   const first = child({ ...sandbox(t), durable: false }, 'lostStart', 1);

@@ -69,7 +69,7 @@ function setup(origins, request) {
   return () => createAgent({ origins, store, request, discovery });
 }
 
-test('two TLS backends register once, resume and fence ambiguous BE-03 conflicts independently', async t => {
+test('two TLS backends register once, resume, resync a used sequence and fence a generation conflict', async t => {
   const prod = await backend(t, '00000001', 7);
   const training = await backend(t, '00000002', 2);
   const origins = { production: prod.origin, training: training.origin };
@@ -87,16 +87,22 @@ test('two TLS backends register once, resume and fence ambiguous BE-03 conflicts
   await first.stop();
   const resumed = agent();
   assert.deepEqual(await resumed.tick(), online);
+  // JD-A X3: BE-03 already saw this sequence (a reservation lost to a power
+  // cut). Its 409 is no rejection: the agent jumps forward and reports again.
   prod.last = 3;
-  assert.deepEqual(await resumed.tick(), { production: 'relink', training: 'online' });
+  assert.deepEqual(await resumed.tick(), online);
   assert.equal(resumed.bindings('production').size, 0);
   training.generation++;
-  assert.deepEqual(await resumed.tick(), { production: 'relink', training: 'relink' });
+  assert.deepEqual(await resumed.tick(), { production: 'online', training: 'relink' });
+  assert.deepEqual([...resumed.bindings('production').keys()], [prod.printerId]);
   assert.equal(resumed.bindings('training').size, 0);
-  assert.deepEqual(prod.sequences, [1, 2, 3]);
+  assert.deepEqual(prod.sequences, [1, 2, 3, 1004]);
   assert.deepEqual(training.sequences, [1, 2, 3]);
+  await resumed.stop();
   const counts = [prod.calls.length, training.calls.length];
-  assert.deepEqual(await agent().tick(), { production: 'relink', training: 'relink' });
+  assert.deepEqual(await agent().tick(), { production: 'online', training: 'relink' });
+  assert.deepEqual(prod.sequences, [1, 2, 3, 1004, 1005]);
+  counts[0] += 2;
   assert.deepEqual([prod.calls.length, training.calls.length], counts);
 });
 

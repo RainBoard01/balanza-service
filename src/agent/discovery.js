@@ -68,7 +68,10 @@ function createDiscovery(config, { post, json, uuid, backoff }) {
       const response = await post('discover', body, agentToken);
       if (response.status !== 200) {
         response.body?.cancel().catch(() => {});
-        if ([401, 403, 409].includes(response.status)) return 'relink';
+        if ([401, 403].includes(response.status)) return 'relink';
+        // BE-03 answers the same 409 CONFLICT for a used sequence and a wrong
+        // generation; the heartbeat just confirmed the generation (see update).
+        if (response.status === 409) return 'sequence';
         throw Error('Reporte no confirmado.');
       }
       const result = resolveBindings(body, await json(response, 65536), uuid);

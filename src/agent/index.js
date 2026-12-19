@@ -128,7 +128,13 @@ function makeStore(fixtures, journal, latency) {
   return handle;
 }
 
-function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery, logger }) {
+// Sequence jump after a 409 to discover (see update).
+const resync = 1000;
+
+// `trainingPhysicalEnabled` mirrors TRAINING_PHYSICAL_ENABLED: only `true`, on a
+// PC without production ever, lets training reach a physical adapter (A-029).
+function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery, logger,
+  trainingPhysicalEnabled = false }) {
   const log = createLog(logger);
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
   const simulation = discovery?.mode === 'simulator' ? { mode: 'simulator', adapter: discovery.adapter } : null;
@@ -248,10 +254,20 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       session = registration;
       const state = await heartbeat(registration);
       if (state === 'relink') return reject('heartbeat');
-      const result = due && state === 'online' && !shutdown
+      let result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return reject('discover');
-      if (result) journal?.quarantine(env, result.observed);
+      // JD-A X3: a sequence reservation lost to a power cut (non-durable write)
+      // repeats a sequence BE-03 already saw. Its 409 right after a heartbeat of
+      // this very generation is a sequence conflict, not a rejection: jump
+      // forward (gaps are allowed) and report again; the credential stays.
+      // Another registration revokes this credential: 401 on the next request.
+      if (result === 'sequence') {
+        log('warn', 'inventory.sequence', { env, count: resync });
+        marker.sequence = Math.min(marker.sequence + resync, Number.MAX_SAFE_INTEGER);
+        result = null;
+        await store.write(env, { ...marker, registration });
+      } else if (result) journal?.quarantine(env, result.observed);
       if (state === 'online' && !shutdown && await resolve(registration) === 'relink') return reject('attempts');
       if (!shutdown) inventory.publish(result);
       if (state === 'offline') retry.fail();
@@ -330,7 +346,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       skew.fail();
       log('warn', 'attempt.backoff', { env, reason: 'clock', count: vetoes });
     }
-    if (journal && simulation) processors.set(env, (printerId, canStart) => {
+    if (journal && simulation) processors.set(env, (printerId, canStart, simulated) => {
       // X5: a deferred cycle admits no new attempt, so a heartbeat waits for
       // at most the attempts already running.
       if (shutdown || running || deferred || duplicated) return 'blocked';
@@ -340,7 +356,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const work = require('./attempt').processAttempt({
         env, origin, printerId, journal, adapter: simulation.adapter, json, uuid,
         registration: session, bindings: inventory.bindings, canStart,
-        post: postAttempt, log, veto,
+        post: postAttempt, log, veto, simulated,
       }).catch(() => 'pending').finally(() => {
         active.delete(work);
         processing--;
@@ -385,7 +401,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
 
   const connections = profiles.map(connection);
   const scheduler = require('./scheduler').createScheduler({
-    journal, inventories, processors, stopping: () => !!shutdown,
+    journal, inventories, processors, stopping: () => !!shutdown, trainingPhysicalEnabled,
   });
   async function tick() {
     if (shutdown) return Object.fromEntries(profiles.map(([env]) => [env, 'blocked']));

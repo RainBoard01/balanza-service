@@ -38,10 +38,9 @@ function markFinished(state, key) {
   for (const old of keys.slice(0, Math.max(0, keys.length - retained))) delete state.finished[old];
 }
 
-function flushDirectory(dir, durable) {
-  // Node cannot open a directory fd on Windows. Flush the file before the
-  // same-volume rename there too; recovery is conservative instead (X2).
-  if (!durable) return;
+// Node cannot fsync a directory on Windows (EPERM). Flush the file before the
+// same-volume rename there too; recovery is conservative instead (X2).
+function syncDirectory(dir) {
   const fd = fs.openSync(dir, 'r');
   try { persist(() => fs.fsyncSync(fd)); } finally { fs.closeSync(fd); }
 }
@@ -113,8 +112,14 @@ function acquire(dir, key) {
 // X2 (JD-A-015): without a directory flush (Windows) a power loss can bring back
 // an older snapshot, e.g. `starting` although `sending` and sendRaw followed.
 // After a stop without the clean mark, such a `starting` is possibly sent.
-function openJournal({ directory, key, durable = process.platform !== 'win32' }) {
+// L48: `durable: true` on Windows is refused before any IO (it would retry the
+// impossible directory fsync and close); only a test may inject `flushDirectory`.
+function openJournal({ directory, key, durable = process.platform !== 'win32', flushDirectory = syncDirectory }) {
+  if (durable && process.platform === 'win32' && flushDirectory === syncDirectory) {
+    throw Error('Diario durable no disponible en Windows.');
+  }
   const dir = fs.realpathSync(directory);
+  const flush = () => durable && flushDirectory(dir);
   const stat = fs.lstatSync(directory);
   if (dirname(dir) !== fs.realpathSync(tmpdir()) || !stat.isDirectory() ||
       (process.getuid && (stat.uid !== process.getuid() || stat.mode & 0o077)) ||
@@ -150,7 +155,7 @@ function openJournal({ directory, key, durable = process.platform !== 'win32' })
       const data = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
       const pending = temporary(dir, Buffer.concat([iv, cipher.getAuthTag(), data]));
       persist(() => fs.renameSync(pending, path));
-      flushDirectory(dir, durable);
+      flush();
     } catch (error) {
       log('error', 'journal.error', { code: error?.code ?? 'unknown' });
       close(); // Never continue with a mutation that might not be on disk.
@@ -159,7 +164,7 @@ function openJournal({ directory, key, durable = process.platform !== 'win32' })
   }
 
   try {
-    flushDirectory(dir, durable);
+    flush();
     if (!owner.first) {
       const file = fs.lstatSync(path);
       if (!file.isFile() || file.nlink !== 1 || file.size <= 28) throw Error('Diario inválido.');
@@ -286,11 +291,13 @@ function openJournal({ directory, key, durable = process.platform !== 'win32' })
       return structuredClone(prior);
     },
     hasProduction() { check(); return !!state.profiles.production; },
+    // Z1 (D20): a simulated training record never touched the printer, so it
+    // never holds the physical serial against production.
     reserved(serial, env, printerId) {
       check();
       return Object.values(state.attempts).some(record => record.serial === serial &&
         (record.env !== env || record.printerId !== printerId) &&
-        !(env === 'production' && record.env === 'training' && record.phase === 'claim'));
+        !(env === 'production' && record.env === 'training' && (record.phase === 'claim' || record.simulated)));
     },
     pending(env, printerId) {
       check();

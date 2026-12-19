@@ -334,7 +334,23 @@ test('stale, oversized, incomplete or ambiguous acknowledgements invalidate prio
   }
 });
 
-for (const status of [401, 403, 409]) {
+// JD-A X3: after a power cut the sequence reservation may be lost and an old
+// sequence repeated. BE-03's 409 right after a valid heartbeat is that sequence
+// conflict: jump 1000 forward and report again, keeping the credential (L38).
+test('discover 409 after a valid heartbeat resyncs the sequence without a relink', async () => {
+  const devices = [ready];
+  const f = fixture({ production }, { production: [{ status: 409 }, { body: ack({ sessionGeneration: 7, sequence: 1002, devices }) }] });
+  const agent = f.agent();
+  assert.deepEqual(await agent.tick(), online);
+  assert.equal(agent.bindings('production').size, 0);
+  assert.deepEqual(f.store.status('production'), { sequence: 1001, linked: true });
+  assert.deepEqual(await agent.tick(), online);
+  assert.equal(agent.bindings('production').size, 1);
+  assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 1002]);
+  assert.deepEqual(f.store.status('production'), { sequence: 1002, linked: true });
+});
+
+for (const status of [401, 403]) {
   test(`discover ${status} leaves a durable relink fence`, async () => {
     const f = fixture({ production }, { production: [{ status }] });
     assert.deepEqual(await f.agent().tick(), { production: 'relink' });

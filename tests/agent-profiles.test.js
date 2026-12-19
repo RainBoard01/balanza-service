@@ -376,6 +376,27 @@ for (const rejection of [401, 403, 409, 'generation']) {
   });
 }
 
+// JD-A-027: once the rejection is durable it no longer fences this process: a
+// new code delivered by an administrator relinks without a restart.
+test('after a persisted rejection a new code relinks in the same process', async t => {
+  const { agent, inbox, store } = await fixture(t);
+  const next = { ...registration, agentToken: 'B'.repeat(43), sessionGeneration: 2 };
+  let denied = false;
+  const service = agent(url => {
+    if (url.endsWith('/register')) return enrolled(denied ? next : registration);
+    if (!denied) {
+      denied = true;
+      return new Response(null, { status: 401 });
+    }
+    return Response.json({ sessionGeneration: 2, lastHeartbeatAt: new Date().toISOString() });
+  });
+  assert.deepEqual(await service.tick(), { production: 'relink' });
+  assert.equal((await store.read('production')).revoked, 'heartbeat');
+  inbox.set('production', { origin: production, code: '00005678' });
+  assert.deepEqual(await service.tick(), { production: 'online' });
+  assert.deepEqual((await store.read('production')).registration, next);
+});
+
 test('an unwritable store does not stop heartbeats with the stored credential; a peer is independent', async t => {
   const { agent, calls, store, inbox } = await fixture(t);
   const setup = agent(url => url.endsWith('/register') ? enrolled(registration) : new Response(null, { status: 503 }));

@@ -56,8 +56,9 @@ const rejected = [401, 403, 404, 409, 422];
 
 // `veto(true)` reports a local time veto, `veto(false)` a send that passed the
 // deadline check (A-020). `log` receives structured events, never the payload.
+// `simulated`: a training attempt that never reaches a physical printer (Z1).
 async function processAttempt({ env, origin, printerId, journal, registration, bindings, adapter, post, json, uuid,
-  canStart, log = () => {}, veto = () => {} }) {
+  canStart, log = () => {}, veto = () => {}, simulated = false }) {
   if (!journal || !isSimulator(adapter) || !uuid(printerId)) return 'blocked';
   let record = journal.pending(env, printerId);
   if (['quarantined', 'uncertain'].includes(record?.phase)) return record.phase;
@@ -144,16 +145,20 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   if (!binding) return 'blocked';
   const { bindingGeneration, nativeId } = binding;
   if (await adapter.getStatus(nativeId) !== 'ready' || !current() || !canStart()) return 'blocked';
+  // X4: a simulated claim reserves nothing (Z1), so it is written only once a
+  // reply may hold a job (to replay the same requestId); an empty poll writes nothing.
+  const fresh = !record && simulated;
   if (!record) {
-    record = { ...owner, requestId: randomUUID() };
-    save('claim');
+    record = { ...owner, requestId: randomUUID(), ...(simulated && { simulated }) };
+    if (!fresh) save('claim');
   }
   const claimed = await send('claim', { printerId, bindingGeneration, requestId: record.requestId });
   const job = claimed.body;
   note(job || claimed.status === 204 ? 'info' : 'warn', 'attempt.claim',
     { http: claimed.status, status: job ? 'claimed' : claimed.lost ? 'lost' : undefined });
-  if (claimed.status === 204) return journal.finish(record, 'empty');
-  if (rejected.includes(claimed.status)) return drop();
+  if (claimed.status === 204) return fresh ? 'empty' : journal.finish(record, 'empty');
+  if (rejected.includes(claimed.status)) return fresh ? 'conflict' : drop();
+  if (fresh) save('claim');
   if (!job) return 'pending';
   // An invalid or replayed snapshot is dropped before `starting`: no byte.
   if (!validClaim(job, record, uuid) || journal.finished(env, job.attemptId)) return drop();
