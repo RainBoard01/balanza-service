@@ -140,3 +140,20 @@ test('loopback pins each environment and accepts only a public CA, not TLS overr
     assert.throws(() => loopbackTransport(production, ca), TypeError);
   }
 });
+
+// U2 risk: the BE04 attempts read crosses verified TLS like the other agent
+// routes; C3 needs the server's Date header from every reply.
+test('verified loopback admits the attempts read, rejects its variants and exposes the server Date', async t => {
+  const server = await backend(t, null, 1);
+  const request = loopbackTransport(server.origin, pem.cert);
+  const response = await request(server.origin + '/api/print-agents/attempts', {
+    headers: { 'Content-Length': '2' }, body: '{}',
+  });
+  assert.equal(response.status, 401);
+  assert.ok(Number.isFinite(Date.parse(response.headers.get('date'))));
+  await response.body.cancel();
+  for (const route of ['attempts/x', 'attempts?x', 'attempts#', 'attempt', 'resolve', '../print-agents/attempts']) {
+    await assert.rejects(request(server.origin + '/api/print-agents/' + route, {}), /Destino local inválido/);
+  }
+  assert.deepEqual(server.calls, ['/api/print-agents/attempts']);
+});

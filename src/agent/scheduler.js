@@ -5,12 +5,13 @@
 function createScheduler({ journal, inventories, processors, stopping }) {
   const busy = new Set();
 
-  function dedicated(binding) {
-    const production = inventories.get('production');
-    if (!production) return !journal.hasProduction();
-    // BE04 cannot distinguish an occupied printer from an empty queue on
-    // claim. Only a distinct training device can get a new reservation.
-    return !journal.wasProduction(binding.serial) && production.separate(binding);
+  // C4: BE04 cannot tell an occupied printer from an empty queue on claim, and
+  // BE-03 answers printer null + generation 0 only for a serial it cannot bind
+  // (duplicate or conflicting). Both profiles share the PC's adapter, so a
+  // production profile reports, and owns, every printer training could see:
+  // training starts only where production is not configured and never was.
+  function dedicated() {
+    return !inventories.has('production') && !journal.hasProduction();
   }
 
   async function processOne(env, printerId) {
@@ -28,7 +29,7 @@ function createScheduler({ journal, inventories, processors, stopping }) {
       if ((!recovering && !binding) || busy.has(serial)) return 'blocked';
       function canStart() {
         if (stopping() || !binding) return false;
-        if (env === 'training' && !dedicated(binding)) return false;
+        if (env === 'training' && !dedicated()) return false;
         return !journal.reserved(serial, env, printerId);
       }
       if (!recovering && !canStart()) return 'blocked';

@@ -4,11 +4,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fork, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs');
+const fs = require('node:fs');
+const { mkdtempSync, readdirSync, readFileSync, rmSync } = fs;
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { randomBytes } = require('node:crypto');
 const { simulationStore, loopbackTransport, createAgent, scriptedTransport } = require('../src/agent');
+const { openJournal } = require('../src/agent/journal');
 const { run, printerId, proof, registration, zplPayload, origin } = require('./fixtures/printing/restart');
 
 function sandbox(t) {
@@ -287,4 +289,62 @@ test('loopback rejects arbitrary job IDs, administrative routes and URL variants
   for (const route of ['bad/start', `${printerId}/resolve`, 'claim?x', `${printerId}/ack#`, '../print-jobs/claim']) {
     await assert.rejects(request(`${base}/api/print-jobs/${route}`, {}), /Destino local inválido/);
   }
+});
+
+// C6 (JD-A-011, JD-B-007): Windows briefly locks files (antivirus, indexer).
+function flaky(t, method, failures, code) {
+  const original = fs[method];
+  let calls = 0;
+  t.mock.method(fs, method, (...args) => {
+    if (++calls <= failures) throw Object.assign(Error(code), { code });
+    return original(...args);
+  });
+  return () => calls;
+}
+
+for (const method of ['renameSync', 'fsyncSync']) {
+  for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+    test(`a transient ${code} on ${method} is retried and the commit lands`, t => {
+      const options = sandbox(t);
+      flaky(t, method, 2, code);
+      const store = simulationStore({ production: { origin, registration } }, options);
+      t.mock.restoreAll();
+      store.close();
+      const reopened = simulationStore({ production: { origin, registration } }, options);
+      assert.deepEqual(reopened.status('production'), store.status('production'));
+      assert.equal(reopened.status('production').linked, true);
+      reopened.close();
+    });
+  }
+}
+
+for (const [code, calls] of [['EPERM', 5], ['ENOSPC', 1]]) {
+  test(`a ${code} rename that does not clear fails safe after ${calls} attempt(s)`, t => {
+    const options = sandbox(t);
+    const before = simulationStore({}, options);
+    before.close();
+    const count = flaky(t, 'renameSync', Infinity, code);
+    assert.throws(() => simulationStore({ production: { origin, registration } }, options));
+    assert.equal(count(), calls);
+    t.mock.restoreAll();
+    const after = simulationStore({}, options);
+    assert.deepEqual(after.status('production'), before.status('production'));
+    assert.equal(after.status('production').linked, false);
+    after.close();
+  });
+}
+
+// JD-A-012: finished-attempt marks keep a bounded window (the latest 1024).
+test('finished-attempt marks are pruned oldest first beyond 1024', t => {
+  const journal = openJournal(sandbox(t));
+  t.mock.method(fs, 'fsyncSync', () => {}); // durability is not under test here
+  const ids = Array.from({ length: 1026 }, () => require('node:crypto').randomUUID());
+  for (const attemptId of ids) {
+    journal.finish({ env: 'production', printerId, proof: { attemptId } }, 'simulated');
+  }
+  assert.equal(journal.finished('production', ids[0]), false);
+  assert.equal(journal.finished('production', ids[1]), false);
+  assert.equal(journal.finished('production', ids[2]), true);
+  assert.equal(journal.finished('production', ids.at(-1)), true);
+  journal.close();
 });

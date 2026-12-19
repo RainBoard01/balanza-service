@@ -32,12 +32,8 @@ function resolveBindings(report, response, uuid) {
     Object.keys(response).length === 3 && Array.isArray(response.devices) && response.devices.length === devices.length);
   const pending = new Map(devices.map(device => [device.nativeId, device]));
   const printers = new Set();
-  const separate = new Map();
   const owners = new Map();
   const bindings = new Map();
-  // Ownership evidence the report cannot bind (ambiguous serial, conflict,
-  // or a positive generation without printer) is still history of the serial.
-  const claimed = new Set();
   // Every reported row, bound or not: what the journal can compare an absent owner against.
   const observed = [];
   for (const row of response.devices) {
@@ -46,14 +42,7 @@ function resolveBindings(report, response, uuid) {
     check(device && Object.keys(row).length === 3 && Number.isSafeInteger(bindingGeneration) && bindingGeneration >= 0);
     pending.delete(nativeId);
     observed.push({ nativeId, serial: device.serial, printerId: typeof printerId === 'string' ? printerId.toLowerCase() : null });
-    if (device.serial && (printerId !== null || bindingGeneration > 0)) claimed.add(device.serial);
-    if (printerId === null) {
-      if (!bindingGeneration && device.status === 'ready' && device.serial &&
-          !devices.some(other => other !== device && other.serial === device.serial)) {
-        separate.set(device.serial, nativeId);
-      }
-      continue;
-    }
+    if (printerId === null) continue;
     check(uuid(printerId) && bindingGeneration > 0);
     const id = printerId.toLowerCase();
     check(!printers.has(id));
@@ -64,7 +53,7 @@ function resolveBindings(report, response, uuid) {
     owners.set(id, owner);
     if (status === 'ready') bindings.set(id, owner);
   }
-  return { owners, bindings, separate, claimed, observed };
+  return { owners, bindings, observed };
 }
 
 function createDiscovery(config, { post, json, uuid, backoff }) {
@@ -98,10 +87,6 @@ function createDiscovery(config, { post, json, uuid, backoff }) {
     report,
     reset() { retry.reset(); },
     publish(result) { current = result; },
-    separate({ serial, nativeId }) {
-      return current && performance.now() < current.expires && current.owners.size > 0 &&
-        current.separate.get(serial) === nativeId;
-    },
     bindings() {
       return current && performance.now() < current.expires ? structuredClone(current.bindings) : new Map();
     },

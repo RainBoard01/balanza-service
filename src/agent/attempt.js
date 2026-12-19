@@ -20,8 +20,22 @@ function validClaim(job, record, uuid) {
 function validLease(lease, record) {
   return lease?.id === record.id && lease.attemptId === record.proof.attemptId &&
     lease.bindingGeneration === record.bindingGeneration && Object.keys(lease).length === 4 &&
-    date(lease.leaseUntil) && Date.parse(lease.leaseUntil) > Date.now();
+    date(lease.leaseUntil);
 }
+
+// C3: BE04 deadlines are on the server clock and never compared with the local
+// wall clock (D20). A reply's Date header (1 s resolution, generated after the
+// request left) maps them to the monotonic clock as of when the request was
+// sent. Without a Date the agent never vetoes on time and relies on BE04.
+const margin = 1000 + 1000; // header resolution + server clock drift (proxy vs database)
+function serverClock(response, sent) {
+  const now = Date.parse(response.headers?.get?.('date') ?? '');
+  return Number.isFinite(now) ? { now, sent } : null;
+}
+// Already passed on the server when it replied: a sound veto.
+const lapsed = (clock, value) => !!clock && Date.parse(value) <= clock.now;
+// Earliest local monotonic instant at which the deadline may have passed.
+const deadline = (clock, value) => clock ? clock.sent + Date.parse(value) - clock.now - margin : Infinity;
 
 function outcome(result) {
   if (result?.outcome === 'accepted') return { action: 'ack', fields: { result: 'simulated' } };
@@ -61,10 +75,13 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   // A lost reply resolves as `lost`; the caller decides by phase.
   async function send(action, fields) {
     const claim = action === 'claim';
+    const sent = performance.now();
     let response;
     try {
       response = await post(claim ? action : `${record.id}/${action}`, fields, agentToken);
-      if (response.status === 200) return { body: await json(response, claim ? 1600000 : 4096) };
+      if (response.status === 200) {
+        return { body: await json(response, claim ? 1600000 : 4096), clock: serverClock(response, sent) };
+      }
     } catch { return { lost: true }; }
     response.body?.cancel().catch(() => {});
     return { status: response.status };
@@ -117,25 +134,26 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   if (!validClaim(job, record, uuid) || journal.finished(env, job.attemptId)) return drop();
   const { id, attemptId, claimToken, copies, createdAt, expiresAt } = job;
   Object.assign(record, { id, copies, createdAt, expiresAt, proof: { attemptId, claimToken, bindingGeneration } });
-  if (Date.parse(expiresAt) <= Date.now()) return journal.finish(record, 'expired');
-  if (Date.parse(job.leaseUntil) <= Date.now()) return journal.finish(record, 'conflict');
+  if (lapsed(claimed.clock, expiresAt)) return journal.finish(record, 'expired');
+  if (lapsed(claimed.clock, job.leaseUntil)) return journal.finish(record, 'conflict');
   if (!current() || !canStart()) return 'pending';
   save('starting');
-  let leaseUntil;
+  let until;
   for (const action of ['start', 'renew']) {
     // From here on BE04 may hold a `printing` job: every exit reports the
     // proven non-send so it can requeue it (B-006), except a refused start.
     if (!current()) return report(notSent);
-    const { status, body } = await send(action, record.proof);
+    const { status, body, clock } = await send(action, record.proof);
     if ([401, 403].includes(status) || (action === 'start' && rejected.includes(status))) return drop();
     if (!validLease(body, record)) return report(notSent);
-    leaseUntil = Date.parse(body.leaseUntil);
+    // The last reply (renew) sets the deadline, not the earlier start lease.
+    until = Math.min(deadline(clock, body.leaseUntil), deadline(clock, expiresAt));
   }
   if (!current()) return report(notSent);
   save('sending');
   // The inventory window, lease or job may lapse while the fence is published.
-  // The local clock can only veto: report the proven non-send, never send on doubt.
-  if (!current() || Date.now() >= Math.min(leaseUntil, Date.parse(expiresAt))) return report(notSent);
+  // Local time can only veto: report the proven non-send, never send on doubt.
+  if (!current() || performance.now() >= until) return report(notSent);
   let result;
   try { result = await adapter.sendRaw(nativeId, Buffer.from(job.zplPayload)); } catch { /* ambiguous */ }
   return report(result);

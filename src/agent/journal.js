@@ -11,12 +11,39 @@ function unsent(record) {
   return ['claim', 'starting'].includes(record.phase) || record.outcome?.action === 'fail';
 }
 
+// C6: on Windows an antivirus, indexer or backup agent briefly holds files
+// open, and rename or fsync fail with EPERM/EBUSY/EACCES. Retry 4 times with a
+// short blocking backoff (at most 150 ms in total, the commit is synchronous);
+// any other error, or one that does not clear, fails as before.
+const transient = ['EPERM', 'EBUSY', 'EACCES'];
+const backoff = [10, 20, 40, 80];
+const pause = new Int32Array(new SharedArrayBuffer(4));
+function persist(operation) {
+  for (let retry = 0; ; retry++) {
+    try { return operation(); } catch (error) {
+      if (retry === backoff.length || !transient.includes(error?.code)) throw error;
+      Atomics.wait(pause, 0, 0, backoff[retry]);
+    }
+  }
+}
+
+// JD-A-012: finished-attempt marks only stop a replayed claim of an attempt
+// already handled. BE04 replays a claim only for the same requestId, i.e. the
+// latest attempts; keep the latest 1024 (about 56 KB) so commits stay small.
+const retained = 1024;
+function markFinished(state, key) {
+  delete state.finished[key];
+  state.finished[key] = true;
+  const keys = Object.keys(state.finished);
+  for (const old of keys.slice(0, Math.max(0, keys.length - retained))) delete state.finished[old];
+}
+
 function flushDirectory(dir) {
   // Node cannot open a directory fd on Windows. Flush the file before the
   // same-volume rename there too; this simulation targets process crashes.
   if (process.platform === 'win32') return;
   const fd = fs.openSync(dir, 'r');
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { persist(() => fs.fsyncSync(fd)); } finally { fs.closeSync(fd); }
 }
 
 function temporary(dir, data) {
@@ -24,7 +51,7 @@ function temporary(dir, data) {
   const fd = fs.openSync(path, 'wx', 0o600);
   try {
     fs.writeFileSync(fd, data);
-    fs.fsyncSync(fd);
+    persist(() => fs.fsyncSync(fd));
   } finally { fs.closeSync(fd); }
   return path;
 }
@@ -117,7 +144,7 @@ function openJournal({ directory, key }) {
       cipher.setAAD(aad);
       const data = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
       const pending = temporary(dir, Buffer.concat([iv, cipher.getAuthTag(), data]));
-      fs.renameSync(pending, path);
+      persist(() => fs.renameSync(pending, path));
       flushDirectory(dir);
     } catch (error) {
       close(); // Never continue with a mutation that might not be on disk.
@@ -151,18 +178,9 @@ function openJournal({ directory, key }) {
   // owner: BE04 records results without it (AC10). Unsent attempts are never
   // fenced: a reservation is dropped on any change (claim) or when its session
   // is gone; otherwise processAttempt reports it as not sent.
-  function quarantine(env, bindings, claimed = [], observed = []) {
+  function quarantine(env, bindings, observed = []) {
     check();
     let changed = false;
-    if (env === 'production' && bindings) {
-      state.productionSerials ??= [];
-      for (const serial of [...[...bindings.values()].map(owner => owner.serial), ...claimed]) {
-        if (!state.productionSerials.includes(serial)) {
-          state.productionSerials.push(serial);
-          changed = true;
-        }
-      }
-    }
     for (const [key, record] of Object.entries(state.attempts)) {
       if (record.env !== env || ['quarantined', 'uncertain'].includes(record.phase)) continue;
       const current = bindings?.get(record.printerId);
@@ -172,7 +190,7 @@ function openJournal({ directory, key }) {
         row.serial === record.serial || row.nativeId === record.nativeId)) continue;
       if (unsent(record) && bindings && record.phase !== 'claim') continue;
       if (unsent(record)) {
-        if (record.proof) state.finished[`${env}:${record.proof.attemptId}`] = true;
+        if (record.proof) markFinished(state, `${env}:${record.proof.attemptId}`);
         delete state.attempts[key];
       } else record.phase = 'quarantined';
       changed = true;
@@ -225,7 +243,6 @@ function openJournal({ directory, key }) {
       return structuredClone(prior);
     },
     hasProduction() { check(); return !!state.profiles.production; },
-    wasProduction(serial) { check(); return state.productionSerials?.includes(serial); },
     reserved(serial, env, printerId) {
       check();
       return Object.values(state.attempts).some(record => record.serial === serial &&
@@ -267,7 +284,7 @@ function openJournal({ directory, key }) {
       for (const [key, record] of Object.entries(state.attempts)) {
         if (record.env !== env || !['uncertain', 'quarantined'].includes(record.phase) ||
             !attemptIds.includes(record.proof?.attemptId)) continue;
-        state.finished[`${env}:${record.proof.attemptId}`] = true;
+        markFinished(state, `${env}:${record.proof.attemptId}`);
         delete state.attempts[key];
         changed = true;
       }
@@ -275,7 +292,7 @@ function openJournal({ directory, key }) {
     },
     finish(record, status) {
       check();
-      if (record.proof) state.finished[`${record.env}:${record.proof.attemptId}`] = true;
+      if (record.proof) markFinished(state, `${record.env}:${record.proof.attemptId}`);
       delete state.attempts[`${record.env}:${record.printerId}`];
       commit();
       return status;

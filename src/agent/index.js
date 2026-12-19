@@ -145,6 +145,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
 
   function connection([env, origin]) {
     let running;
+    let deferred;
     const retry = backoff();
     const resolution = backoff();
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
@@ -215,7 +216,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return 'relink';
-      if (result) journal?.quarantine(env, result.owners, result.claimed, result.observed);
+      if (result) journal?.quarantine(env, result.owners, result.observed);
       if (state === 'online' && !shutdown) await resolve(registration);
       await store.write(env, { ...marker, registration });
       if (!shutdown) inventory.publish(result);
@@ -311,13 +312,27 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         active.delete(work);
         processing--;
         if (shutdown && !processing) inventory.publish(null);
+        // Start the deferred cycle synchronously: no attempt can slip in between.
+        if (!processing && deferred) {
+          const { resolve } = deferred;
+          deferred = undefined;
+          resolve(shutdown ? [env, 'blocked'] : cycle());
+        }
       });
       active.add(work);
       return work;
     });
 
-    return () => {
-      if (processing) return [env, 'busy'];
+    // JD-A-008: a cycle that meets attempts in flight runs right after the last
+    // one ends, never dropped: heartbeats keep the agent present (30 s TTL).
+    function cycle() {
+      if (processing) {
+        if (!deferred) {
+          deferred = {};
+          deferred.promise = new Promise(resolve => { deferred.resolve = resolve; });
+        }
+        return deferred.promise;
+      }
       if (!retry.ready()) return [env, 'offline'];
       if (!running) {
         inventory.publish(null);
@@ -331,7 +346,8 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         active.add(running);
       }
       return running.then(state => [env, state]);
-    };
+    }
+    return cycle;
   }
 
   const connections = profiles.map(connection);
