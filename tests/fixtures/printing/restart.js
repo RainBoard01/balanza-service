@@ -47,6 +47,8 @@ async function run(options, scenario, sequence) {
     fixtures[origin].discover.body.devices.push({ printerId: null, nativeId: 'sim:2', bindingGeneration: 0 });
   }
   if (scenario.startsWith('deny')) fixtures[origin].ack = { status: Number(scenario.slice(4)) };
+  if (scenario === 'renewConflictFail') Object.assign(fixtures[origin], { renew: { status: 409 }, fail: { status: 409 } });
+  if (scenario === 'unplugged') fixtures[origin].discover.body.devices = [];
   if (scenario === 'both') {
     const training = { ...registration, agentToken: 'u'.repeat(43) };
     profiles.training = { origin: 'https://train.test', registration: training };
@@ -59,6 +61,7 @@ async function run(options, scenario, sequence) {
   })) : undefined;
   const adapter = createSimulator({ devices, faults: ['partial', 'preSend'].includes(scenario) ? [scenario] : [] });
   if (scenario === 'media') adapter.setMediaReady(false);
+  if (scenario === 'unplugged') adapter.setConnected(false);
   let store;
   try { store = simulationStore(profiles, options); } catch (error) {
     if (scenario === 'locked') return { blocked: true };
@@ -66,13 +69,21 @@ async function run(options, scenario, sequence) {
   }
   const agent = createAgent({ origins, request, store, discovery: { mode: 'simulator', adapter } });
   await agent.tick();
-  if (require.main === module && ['crash', 'failClaim', 'failSending', 'failOutcome', 'failRestore', 'deny401', 'deny403'].includes(scenario) && sequence === 1) {
+  if (require.main === module && ['crash', 'crashStarting', 'failClaim', 'failSending', 'failOutcome', 'failRestore', 'deny401', 'deny403'].includes(scenario) && sequence === 1) {
     // Intercept publication only inside this disposable child, after the
     // encrypted temporary file is complete but before it replaces the fence.
     const fs = require('node:fs');
     const rename = fs.renameSync;
     let restoredRenewal = false;
+    let afterClaim = 0;
     fs.renameSync = (...args) => {
+      // After claim: credential restore, `starting` fence, then the credential
+      // removal before start. Die there: `starting` is durable, start never left.
+      if (scenario === 'crashStarting' && request.history().some(entry => entry.url.endsWith('/claim')) &&
+          ++afterClaim === 3) {
+        fs.writeSync(1, JSON.stringify({ sends: adapter.sendCount() }));
+        process.exit(0);
+      }
       if (scenario === 'crash' && adapter.sendCount()) {
         fs.writeSync(1, JSON.stringify({ sends: adapter.sendCount() }));
         process.exit(0);

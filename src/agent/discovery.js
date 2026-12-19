@@ -38,11 +38,14 @@ function resolveBindings(report, response, uuid) {
   // Ownership evidence the report cannot bind (ambiguous serial, conflict,
   // or a positive generation without printer) is still history of the serial.
   const claimed = new Set();
+  // Every reported row, bound or not: what the journal can compare an absent owner against.
+  const observed = [];
   for (const row of response.devices) {
     const { nativeId, printerId, bindingGeneration } = row;
     const device = pending.get(nativeId);
     check(device && Object.keys(row).length === 3 && Number.isSafeInteger(bindingGeneration) && bindingGeneration >= 0);
     pending.delete(nativeId);
+    observed.push({ nativeId, serial: device.serial, printerId: typeof printerId === 'string' ? printerId.toLowerCase() : null });
     if (device.serial && (printerId !== null || bindingGeneration > 0)) claimed.add(device.serial);
     if (printerId === null) {
       if (!bindingGeneration && device.status === 'ready' && device.serial &&
@@ -61,7 +64,7 @@ function resolveBindings(report, response, uuid) {
     owners.set(id, owner);
     if (status === 'ready') bindings.set(id, owner);
   }
-  return { owners, bindings, separate, claimed };
+  return { owners, bindings, separate, claimed, observed };
 }
 
 function createDiscovery(config, { post, json, uuid, backoff }) {

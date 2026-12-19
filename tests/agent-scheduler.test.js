@@ -121,6 +121,128 @@ for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409',
   });
 }
 
+// Run `fault` around the n-th journal publication after `route` was requested.
+// After claim: credential restore, `starting`; after renew: restore, `sending`.
+function publication(t, routes, route, faults) {
+  const rename = fs.renameSync;
+  let count = 0;
+  t.mock.method(fs, 'renameSync', (...args) => {
+    const fault = routes().includes(route) && faults[++count];
+    return fault ? fault(() => rename(...args)) : rename(...args);
+  });
+}
+
+// The inventory window (performance clock) closes, as in a real stall.
+function stall(t) {
+  const now = performance.now.bind(performance);
+  let skew = 0;
+  t.mock.method(performance, 'now', () => now() + skew);
+  return write => {
+    const result = write();
+    skew = 60000;
+    return result;
+  };
+}
+
+// C1/A-004: every interruption before the `sending` fence is a proven non-send.
+for (const [name, overrides, expectedRoutes, expected] of [
+  ['start 503', { start: { status: 503 } }, ['claim', 'start', 'fail'], 'queued'],
+  ['lost start', { start: { lost: true } }, ['claim', 'start', 'fail'], 'queued'],
+  ['renew 503', { renew: { status: 503 } }, ['claim', 'start', 'renew', 'fail'], 'queued'],
+  ['lost renew', { renew: { lost: true } }, ['claim', 'start', 'renew', 'fail'], 'queued'],
+  ['invalid renew lease', { renew: { body: {} } }, ['claim', 'start', 'renew', 'fail'], 'queued'],
+  ['lost renew, fail 409', { renew: { lost: true }, fail: { status: 409 } }, ['claim', 'start', 'renew', 'fail'], 'conflict'],
+  ['start 409', { start: { status: 409 } }, ['claim', 'start'], 'conflict'],
+]) test(name + ' before the sending fence never escalates', async t => {
+  const prod = work(printerId);
+  const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, claim: [prod.claim, { status: 204 }], ...overrides } });
+  assert.equal(await agent.processOne('production', printerId), expected);
+  assert.equal(adapter.sendCount(), 0);
+  assert.deepEqual(routes(), expectedRoutes.map(route => 'prod:' + route));
+  assert.equal(await agent.processOne('production', printerId), 'empty');
+});
+
+for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409', { status: 409 }, 'conflict']]) {
+  test('the inventory window closing before the renew lease reports definitelyNotSent: ' + name, async t => {
+    const prod = work(printerId);
+    const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, ...(fail && { fail }) } });
+    publication(t, routes, 'prod:renew', { 1: stall(t) });
+    assert.equal(await agent.processOne('production', printerId), expected);
+    assert.equal(adapter.sendCount(), 0);
+    assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+  });
+}
+
+// JD-A-007: each ownership recheck after claim has its own observable effect.
+test('ownership lost before the starting fence keeps only the unsent claim', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
+  publication(t, routes, 'prod:claim', { 1: stall(t) });
+  assert.equal(await agent.processOne('production', printerId), 'pending');
+  assert.deepEqual(routes(), ['prod:claim']);
+  assert.equal(adapter.sendCount(), 0);
+});
+
+test('ownership lost at the starting fence never calls start', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
+  publication(t, routes, 'prod:claim', { 2: stall(t) });
+  assert.equal(await agent.processOne('production', printerId), 'queued');
+  assert.deepEqual(routes(), ['prod:claim', 'prod:fail']);
+  assert.equal(adapter.sendCount(), 0);
+});
+
+test('ownership lost while the sending fence is published never sends', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
+  publication(t, routes, 'prod:renew', { 2: stall(t) });
+  assert.equal(await agent.processOne('production', printerId), 'queued');
+  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+  assert.equal(adapter.sendCount(), 0);
+});
+
+test('ownership lost before the sending fence never publishes an ambiguous fence', async t => {
+  const open = setup(t);
+  const prod = work(printerId);
+  const first = await open({ prod });
+  // Then the next two publications: the second one fails and closes the journal.
+  publication(t, first.routes, 'prod:renew', { 1: stall(t), 3: () => { throw Error('No se pudo publicar.'); } });
+  assert.equal(await first.agent.processOne('production', printerId), 'pending');
+  t.mock.restoreAll();
+  const next = await open({ prod, sequence: 2 });
+  assert.equal(await next.agent.processOne('production', printerId), 'queued');
+  assert.deepEqual(next.routes(), ['prod:fail']);
+  assert.equal(first.adapter.sendCount() + next.adapter.sendCount(), 0);
+});
+
+test('a claim replaying a finished attempt is dropped without a second send', async t => {
+  const prod = work(printerId);
+  const { agent, routes, adapter } = await setup(t)({
+    prod: { ...prod, claim: [prod.claim, prod.claim], ack: [prod.ack, prod.ack] } });
+  assert.equal(await agent.processOne('production', printerId), 'simulated');
+  assert.equal(await agent.processOne('production', printerId), 'conflict');
+  assert.equal(adapter.sendCount(), 1);
+  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack', 'prod:claim']);
+});
+
+test('a claim whose lease already lapsed on the local clock never starts', async t => {
+  const prod = work(printerId);
+  const claim = { body: { ...prod.claim.body, leaseUntil: new Date(Date.now() - 1000).toISOString() } };
+  const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, claim } });
+  assert.equal(await agent.processOne('production', printerId), 'conflict');
+  assert.deepEqual(routes(), ['prod:claim']);
+  assert.equal(adapter.sendCount(), 0);
+});
+
+// JD-A-002: BE04 records results without the printer (AC10).
+test('poll replays a durable receipt for a printer missing from the inventory', async t => {
+  const open = setup(t);
+  const prod = work(printerId);
+  const initial = await open({ prod: { ...prod, ack: { lost: true } } });
+  assert.equal(await initial.agent.processOne('production', printerId), 'pending');
+  const gone = await open({ devices: [], prod, sequence: 2 });
+  await gone.agent.poll();
+  assert.deepEqual(gone.routes(), ['prod:ack']);
+  assert.equal(initial.adapter.sendCount() + gone.adapter.sendCount(), 1);
+});
+
 test('shared serial: training-first concurrent calls cannot bypass production or duplicate a claim', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train: work(trainId) });
   assert.deepEqual(await Promise.all([agent.processOne('training', trainId), agent.processOne('production', printerId),
@@ -204,13 +326,11 @@ test('production media error and subsequent withdrawal do not turn a shared devi
   const initial = await open({ prod: { ...prod, ack: { lost: true } } });
   await initial.agent.poll();
   assert.equal(initial.adapter.sendCount(), 1);
-  const media = await open({ devices: [{ ...first, status: 'error' }], sequence: 2 });
+  // The receipt is replayed despite the media error (AC10).
+  const media = await open({ devices: [{ ...first, status: 'error' }], prod, sequence: 2 });
   await media.agent.poll();
-  assert.deepEqual(media.routes(), []);
-  const ready = await open({ prod, sequence: 3 });
-  await ready.agent.poll();
-  assert.deepEqual(ready.routes(), ['prod:ack']);
-  const changed = await open({ devices: [first, second], sequence: 4, production: [null, secondId] });
+  assert.deepEqual(media.routes(), ['prod:ack']);
+  const changed = await open({ devices: [first, second], sequence: 3, production: [null, secondId] });
   assert.equal(await changed.agent.processOne('training', trainId), 'blocked');
   assert.deepEqual(changed.routes(), []);
 });

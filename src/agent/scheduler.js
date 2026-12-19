@@ -20,13 +20,14 @@ function createScheduler({ journal, inventories, processors, stopping }) {
       const prior = journal.pending(env, printerId);
       if (['uncertain', 'quarantined'].includes(prior?.phase)) return prior.phase;
       const binding = inventories.get(env).bindings().get(printerId);
-      if (!binding || busy.has(binding.serial)) return 'blocked';
-      const { serial } = binding;
-      // Once started, only reconcile. Never let a later production request
-      // preempt a training send, including one interrupted by a restart.
+      // Once started, only reconcile, with or without the printer. Never let a
+      // later production request preempt a training send, including one
+      // interrupted by a restart.
       const recovering = prior && prior.phase !== 'claim';
+      const serial = recovering ? prior.serial : binding?.serial;
+      if ((!recovering && !binding) || busy.has(serial)) return 'blocked';
       function canStart() {
-        if (stopping()) return false;
+        if (stopping() || !binding) return false;
         if (env === 'training' && !dedicated(binding)) return false;
         return !journal.reserved(serial, env, printerId);
       }
@@ -40,7 +41,11 @@ function createScheduler({ journal, inventories, processors, stopping }) {
   async function poll() {
     const tasks = [];
     for (const env of ['production', 'training']) {
-      for (const id of inventories.get(env)?.bindings().keys() ?? []) {
+      const inventory = inventories.get(env);
+      if (!inventory) continue;
+      let started = [];
+      try { started = journal?.started(env) ?? []; } catch { /* closed: processOne blocks */ }
+      for (const id of new Set([...inventory.bindings().keys(), ...started])) {
         tasks.push(processOne(env, id));
       }
     }

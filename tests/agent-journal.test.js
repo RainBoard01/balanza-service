@@ -26,7 +26,7 @@ function child(options, scenario, sequence) {
 }
 
 for (const [scenario, action, state, sends] of [
-  ['lostAck', 'ack', 'simulated', 1], ['lostStart', 'uncertain', 'uncertain', 0],
+  ['lostAck', 'ack', 'simulated', 1],
   ['partial', 'uncertain', 'uncertain', 1], ['preSend', 'fail', 'queued', 1],
 ]) test(`restart after ${scenario}: exact receipt only`, t => {
   const options = sandbox(t);
@@ -86,19 +86,74 @@ for (const [scenario, sends, last] of [
   assert.equal(first.routes.at(-1), last);
   const next = child(options, scenario, 2);
   assert.equal(next.installationId, first.installationId);
-  assert.equal(next.result, scenario === 'failClaim' ? 'simulated' : 'uncertain');
+  // A failed `sending` publication leaves `starting` durable: no byte left (C1).
+  assert.equal(next.result, { failClaim: 'simulated', failSending: 'queued', failOutcome: 'uncertain' }[scenario]);
   assert.equal(next.sends, scenario === 'failClaim' ? 1 : 0);
 });
 
-test('a failed credential restore after renew prevents send and blocks the next process', t => {
+test('a failed credential restore after renew prevents send and drops the unsent start on relink', t => {
   const options = sandbox(t);
   const first = child(options, 'failRestore', 1);
   assert.equal(first.routes.at(-1), 'renew');
   assert.equal(first.sends, 0);
   const next = child(options, 'failRestore', 2);
   assert.deepEqual(next.routes, []);
-  assert.equal(next.result, 'quarantined');
+  assert.equal(next.result, 'blocked');
   assert.equal(next.sends, 0);
+});
+
+// C1 (JD-A-001/JD-B-001): nothing before the `sending` fence can have sent a byte.
+test('a lost start reply reports definitelyNotSent at once, never uncertain', t => {
+  const first = child(sandbox(t), 'lostStart', 1);
+  assert.equal(first.result, 'queued');
+  assert.deepEqual(first.routes, ['heartbeat', 'discover', 'claim', 'start', 'fail']);
+  assert.equal(first.sends, 0);
+});
+
+// Moved: the proof is void under the new binding generation; drop, no report.
+for (const [later, routes, state] of [['crashStarting', ['heartbeat', 'discover', 'fail'], 'queued'],
+  ['moved', ['heartbeat', 'discover'], 'conflict'], ['unplugged', ['heartbeat', 'discover', 'fail'], 'queued']]) {
+  test(`a crash after the starting fence recovers as definitelyNotSent (${later})`, t => {
+    const options = sandbox(t);
+    assert.deepEqual(child(options, 'crashStarting', 1), { sends: 0 });
+    const next = child(options, later, 2);
+    assert.equal(next.result, state);
+    assert.deepEqual(next.routes, routes);
+    assert.equal(next.sends, 0);
+  });
+}
+
+test('a new session drops an unsent start instead of quarantining it', t => {
+  const options = sandbox(t);
+  child(options, 'crashStarting', 1);
+  const next = child(options, 'newSession', 2);
+  assert.notEqual(next.result, 'quarantined');
+  assert.ok(!next.routes.includes('fail') && !next.routes.includes('uncertain'));
+  assert.equal(next.sends, 0);
+});
+
+// JD-A-002: a printer missing from the inventory is not a new owner.
+for (const [first, action, state] of [['lostAck', 'ack', 'simulated'], ['crash', 'uncertain', 'uncertain']]) {
+  test(`an unplugged printer still replays the ${action} report`, t => {
+    const options = sandbox(t);
+    child(options, first, 1);
+    const next = child(options, 'unplugged', 2);
+    assert.equal(next.result, state);
+    assert.deepEqual(next.routes, ['heartbeat', 'discover', action]);
+    assert.equal(next.sends, 0);
+  });
+}
+
+test('an unplugged printer keeps an unsent reservation without quarantine', t => {
+  const options = sandbox(t);
+  const first = child(options, 'lostClaim', 1);
+  const gone = child(options, 'unplugged', 2);
+  assert.equal(gone.result, 'blocked');
+  assert.deepEqual(gone.routes, ['heartbeat', 'discover']);
+  const back = child(options, 'lostClaim', 3);
+  assert.equal(back.requestId, first.requestId);
+  assert.equal(back.result, 'simulated');
+  assert.equal(back.sends, 1);
 });
 
 test('exit after send before outcome commit never re-enters the simulator', t => {
@@ -137,17 +192,13 @@ test('the same origin cannot switch profiles and reuse a discovery sequence', t 
   assert.equal(child(options, 'empty', 2).result, 'empty');
 });
 
-test('media error defers a pending receipt without losing ownership', t => {
+test('media error does not defer replaying a durable receipt (AC10)', t => {
   const options = sandbox(t);
   child(options, 'lostAck', 1);
   const error = child(options, 'media', 2);
-  assert.equal(error.result, 'blocked');
-  assert.deepEqual(error.routes, ['heartbeat', 'discover']);
+  assert.equal(error.result, 'simulated');
+  assert.deepEqual(error.routes, ['heartbeat', 'discover', 'ack']);
   assert.equal(error.sends, 0);
-  const ready = child(options, 'lostAck', 3);
-  assert.equal(ready.result, 'simulated');
-  assert.deepEqual(ready.routes, ['heartbeat', 'discover', 'ack']);
-  assert.equal(ready.sends, 0);
 });
 
 test('an ambiguous serial permanently fences a pending receipt', t => {
@@ -193,8 +244,9 @@ for (const scenario of ['moved', 'revoked', 'newSession', 'conflict', 'late']) {
   });
 }
 
-for (const [scenario, expected] of [['expired', 'expired'], ['badHash', 'quarantined'],
-  ['physical', 'quarantined'], ['empty', 'empty'], ['badLease', 'pending']]) {
+// An invalid snapshot is dropped before `starting`: no byte, no quarantine (C1).
+for (const [scenario, expected] of [['expired', 'expired'], ['badHash', 'conflict'],
+  ['physical', 'conflict'], ['empty', 'empty'], ['badLease', 'queued']]) {
   test(`${scenario} never sends`, async t => {
     const result = await run(sandbox(t), scenario, 1);
     assert.equal(result.result, expected);
@@ -203,17 +255,20 @@ for (const [scenario, expected] of [['expired', 'expired'], ['badHash', 'quarant
   });
 }
 
-// R3-002/R4-2: renew happens before any byte; its 409 is a lost reservation.
-test('a 409 on renew drops the unsent reservation without quarantining the printer', async t => {
-  const options = sandbox(t);
-  const first = await run(options, 'renewConflict', 1);
-  assert.equal(first.result, 'conflict');
-  assert.equal(first.sends, 0);
-  assert.deepEqual(first.routes, ['heartbeat', 'discover', 'claim', 'start', 'renew']);
-  const next = await run(options, 'empty', 2);
-  assert.equal(next.result, 'empty');
-  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'claim']);
-});
+// R3-002/R4-2 + B-006: renew happens before any byte; its 409 is a lost
+// reservation, reported as not sent so BE04 can requeue a printing job.
+for (const [scenario, expected] of [['renewConflict', 'queued'], ['renewConflictFail', 'conflict']]) {
+  test(`a 409 on renew reports definitelyNotSent (${expected}) without quarantining the printer`, async t => {
+    const options = sandbox(t);
+    const first = await run(options, scenario, 1);
+    assert.equal(first.result, expected);
+    assert.equal(first.sends, 0);
+    assert.deepEqual(first.routes, ['heartbeat', 'discover', 'claim', 'start', 'renew', 'fail']);
+    const next = await run(options, 'empty', 2);
+    assert.equal(next.result, 'empty');
+    assert.deepEqual(next.routes, ['heartbeat', 'discover', 'claim']);
+  });
+}
 
 test('training and production use separate session counters and attempts', async t => {
   const options = sandbox(t);

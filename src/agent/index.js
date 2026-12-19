@@ -213,7 +213,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return 'relink';
-      if (result) journal?.quarantine(env, result.owners, result.claimed);
+      if (result) journal?.quarantine(env, result.owners, result.claimed, result.observed);
       await store.write(env, { ...marker, registration });
       if (!shutdown) inventory.publish(result);
       // A failed restoration must expose the marker on the very next tick.

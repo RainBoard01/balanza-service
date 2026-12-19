@@ -2,6 +2,7 @@
 
 const { createHash, randomUUID } = require('node:crypto');
 const { isSimulator } = require('../printing/simulator');
+const { unsent } = require('./journal');
 
 const date = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString() === value;
@@ -33,45 +34,49 @@ function outcome(result) {
 }
 
 const statuses = { ack: ['simulated', 'uncertain'], fail: ['queued', 'failed'], uncertain: ['uncertain'] };
+const notSent = { outcome: 'definitelyNotSent' };
+const rejected = [401, 403, 404, 409, 422];
 
 async function processAttempt({ env, origin, printerId, journal, registration, bindings, adapter, post, json, uuid, canStart }) {
   if (!journal || !isSimulator(adapter) || !uuid(printerId)) return 'blocked';
   let record = journal.pending(env, printerId);
   if (['quarantined', 'uncertain'].includes(record?.phase)) return record.phase;
   const binding = bindings().get(printerId);
-  if (!binding || !registration || binding.bindingGeneration > 2147483647 ||
-      binding.sessionGeneration !== registration.sessionGeneration) return 'blocked';
+  if (!registration || (binding && (binding.bindingGeneration > 2147483647 ||
+      binding.sessionGeneration !== registration.sessionGeneration))) return 'blocked';
   const { agentId, sessionGeneration, agentToken } = registration;
-  const { bindingGeneration, serial, nativeId } = binding;
-  const owner = { env, origin, agentId, sessionGeneration, printerId, bindingGeneration, serial, nativeId };
+  const owner = { env, origin, agentId, sessionGeneration };
+  if (binding) {
+    const { bindingGeneration, serial, nativeId } = binding;
+    Object.assign(owner, { printerId, bindingGeneration, serial, nativeId });
+  }
   const save = phase => journal.save(record, phase);
-  if (record && Object.entries(owner).some(([key, value]) => record[key] !== value)) return save('quarantined');
+  const drop = () => journal.finish(record, 'conflict');
   const current = () => {
     journal.check();
-    return bindings().get(printerId)?.sequence === binding.sequence;
+    return !!binding && bindings().get(printerId)?.sequence === binding.sequence;
   };
 
+  // Results need no printer: BE04 authorizes them with the proof (AC10).
+  // A lost reply resolves as `lost`; the caller decides by phase.
   async function send(action, fields) {
-    if (!current()) return { state: 'pending' };
     const claim = action === 'claim';
-    const response = await post(claim ? action : `${record.id}/${action}`, fields, agentToken);
-    if (response.status === 200) return { body: await json(response, claim ? 1600000 : 4096) };
+    let response;
+    try {
+      response = await post(claim ? action : `${record.id}/${action}`, fields, agentToken);
+      if (response.status === 200) return { body: await json(response, claim ? 1600000 : 4096) };
+    } catch { return { lost: true }; }
     response.body?.cancel().catch(() => {});
-    if (claim && response.status === 204) return { state: journal.finish(record, 'empty') };
-    if (response.status === 409 && (['claim', 'start', 'renew'].includes(action) ||
-        (action === 'fail' && fields.outcome === 'definitelyNotSent'))) {
-      // No byte was sent: the reservation is lost (BE04 answers 409 for an
-      // expired lease, stale binding or token alike). Drop it, never quarantine.
-      return { state: journal.finish(record, 'conflict') };
-    }
-    if ([401, 403, 404, 409, 422].includes(response.status)) return { state: save('quarantined') };
-    return { state: 'pending' };
+    return { status: response.status };
   }
 
   async function receipt() {
     const { action, fields } = record.outcome;
-    const { state, body } = await send(action, { ...record.proof, ...fields });
-    if (state) return state;
+    journal.check();
+    const { status, body } = await send(action, { ...record.proof, ...fields });
+    // No byte was sent: BE04 answers 409 for an expired lease, a stale binding
+    // or a job that never started alike. Drop it, never quarantine.
+    if (rejected.includes(status)) return unsent(record) ? drop() : save('quarantined');
     if (body?.id !== record.id || body.printerId !== printerId || body.mode !== 'simulation' ||
         body.copies !== record.copies || body.createdAt !== record.createdAt || body.expiresAt !== record.expiresAt ||
         Object.keys(body).length !== 7 || !statuses[action].includes(body.status)) return 'pending';
@@ -85,17 +90,31 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     return receipt();
   }
 
-  if (record?.phase === 'receipt') return receipt();
-  // A crash after either fence is ambiguous, even if sendRaw never returned.
-  if (record && record.phase !== 'claim') return report(null);
+  if (record) {
+    // A recorded attempt is only reconciled. Its proof is void under another
+    // owner (BE04 checks session and binding generation): fence only a send.
+    if (Object.entries(owner).some(([key, value]) => record[key] !== value)) {
+      return unsent(record) ? drop() : save('quarantined');
+    }
+    if (record.phase === 'receipt') return receipt();
+    // `starting` precedes every byte; a crash after `sending` is ambiguous,
+    // even if sendRaw never returned.
+    if (record.phase !== 'claim') return report(record.phase === 'starting' ? notSent : null);
+  }
+  if (!binding) return 'blocked';
+  const { bindingGeneration, nativeId } = binding;
   if (await adapter.getStatus(nativeId) !== 'ready' || !current() || !canStart()) return 'blocked';
   if (!record) {
     record = { ...owner, requestId: randomUUID() };
     save('claim');
   }
-  const { state, body: job } = await send('claim', { printerId, bindingGeneration, requestId: record.requestId });
-  if (state) return state;
-  if (!validClaim(job, record, uuid) || journal.finished(env, job.attemptId)) return save('quarantined');
+  const claimed = await send('claim', { printerId, bindingGeneration, requestId: record.requestId });
+  if (claimed.status === 204) return journal.finish(record, 'empty');
+  if (rejected.includes(claimed.status)) return drop();
+  const job = claimed.body;
+  if (!job) return 'pending';
+  // An invalid or replayed snapshot is dropped before `starting`: no byte.
+  if (!validClaim(job, record, uuid) || journal.finished(env, job.attemptId)) return drop();
   const { id, attemptId, claimToken, copies, createdAt, expiresAt } = job;
   Object.assign(record, { id, copies, createdAt, expiresAt, proof: { attemptId, claimToken, bindingGeneration } });
   if (Date.parse(expiresAt) <= Date.now()) return journal.finish(record, 'expired');
@@ -104,17 +123,19 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   save('starting');
   let leaseUntil;
   for (const action of ['start', 'renew']) {
-    const reply = await send(action, record.proof);
-    if (reply.state) return reply.state;
-    if (!validLease(reply.body, record)) return 'pending';
-    leaseUntil = Date.parse(reply.body.leaseUntil);
+    // From here on BE04 may hold a `printing` job: every exit reports the
+    // proven non-send so it can requeue it (B-006), except a refused start.
+    if (!current()) return report(notSent);
+    const { status, body } = await send(action, record.proof);
+    if ([401, 403].includes(status) || (action === 'start' && rejected.includes(status))) return drop();
+    if (!validLease(body, record)) return report(notSent);
+    leaseUntil = Date.parse(body.leaseUntil);
   }
-  if (!current()) return 'pending';
+  if (!current()) return report(notSent);
   save('sending');
-  if (!current()) return 'pending';
-  // The lease or job may lapse while the fence is published. The local clock
-  // can only veto: report the proven non-send, never send on doubt.
-  if (Date.now() >= Math.min(leaseUntil, Date.parse(expiresAt))) return report({ outcome: 'definitelyNotSent' });
+  // The inventory window, lease or job may lapse while the fence is published.
+  // The local clock can only veto: report the proven non-send, never send on doubt.
+  if (!current() || Date.now() >= Math.min(leaseUntil, Date.parse(expiresAt))) return report(notSent);
   let result;
   try { result = await adapter.sendRaw(nativeId, Buffer.from(job.zplPayload)); } catch { /* ambiguous */ }
   return report(result);

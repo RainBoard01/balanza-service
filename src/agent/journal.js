@@ -5,6 +5,12 @@ const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 
+// Nothing before the `sending` fence can have sent a byte; neither can an
+// attempt whose recorded result is the proven non-send (`fail`).
+function unsent(record) {
+  return ['claim', 'starting'].includes(record.phase) || record.outcome?.action === 'fail';
+}
+
 function flushDirectory(dir) {
   // Node cannot open a directory fd on Windows. Flush the file before the
   // same-volume rename there too; this simulation targets process crashes.
@@ -138,7 +144,14 @@ function openJournal({ directory, key }) {
     throw Error('Diario no disponible.');
   }
 
-  function quarantine(env, bindings, claimed = []) {
+  // Fence only an attempt that may have sent bytes (`sending`, or a receipt
+  // other than the proven non-send) whose owner changed or cannot be verified:
+  // its session is gone (no `bindings`), or the report shows its printer, serial
+  // or nativeId under other terms. A printer absent from the report is not a new
+  // owner: BE04 records results without it (AC10). Unsent attempts are never
+  // fenced: a reservation is dropped on any change (claim) or when its session
+  // is gone; otherwise processAttempt reports it as not sent.
+  function quarantine(env, bindings, claimed = [], observed = []) {
     check();
     let changed = false;
     if (env === 'production' && bindings) {
@@ -150,12 +163,18 @@ function openJournal({ directory, key }) {
         }
       }
     }
-    for (const record of Object.values(state.attempts)) {
+    for (const [key, record] of Object.entries(state.attempts)) {
       if (record.env !== env || ['quarantined', 'uncertain'].includes(record.phase)) continue;
       const current = bindings?.get(record.printerId);
       if (current && ['bindingGeneration', 'sessionGeneration', 'nativeId', 'serial'].every(
         field => current[field] === record[field])) continue;
-      record.phase = 'quarantined';
+      if (bindings && !current && !observed.some(row => row.printerId === record.printerId ||
+        row.serial === record.serial || row.nativeId === record.nativeId)) continue;
+      if (unsent(record) && bindings && record.phase !== 'claim') continue;
+      if (unsent(record)) {
+        if (record.proof) state.finished[`${env}:${record.proof.attemptId}`] = true;
+        delete state.attempts[key];
+      } else record.phase = 'quarantined';
       changed = true;
     }
     if (changed) commit();
@@ -217,6 +236,12 @@ function openJournal({ directory, key }) {
       check();
       return structuredClone(state.attempts[`${env}:${printerId}`]);
     },
+    // Started attempts are reconciled with BE04 even without their printer.
+    started(env) {
+      check();
+      return Object.values(state.attempts).filter(record => record.env === env &&
+        ['starting', 'sending', 'receipt'].includes(record.phase)).map(record => record.printerId);
+    },
     save(record, phase) {
       check();
       record.phase = phase;
@@ -238,4 +263,4 @@ function openJournal({ directory, key }) {
   };
 }
 
-module.exports = { openJournal };
+module.exports = { openJournal, unsent };
