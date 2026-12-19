@@ -58,19 +58,21 @@ function backoff() {
 }
 
 // Only the opaque handle crosses the test boundary. Reusing it across agent
-// instances retains the same installation, credential fence and counters.
+// instances retains the same installation, credential, rejection and counters.
 const simulationStores = new WeakMap();
 
+// `latency` (ms) makes every store operation a delayed promise, like the
+// Windows store (one PowerShell process per call).
 function simulationStore(fixtures, options) {
   const input = structuredClone(fixtures);
   const journal = options && require('./journal').openJournal(options);
-  try { return makeStore(input, journal); } catch (error) {
+  try { return makeStore(input, journal, options?.latency); } catch (error) {
     journal?.close();
     throw error;
   }
 }
 
-function makeStore(fixtures, journal) {
+function makeStore(fixtures, journal, latency) {
   const installationId = journal?.installationId ?? randomUUID();
   const profiles = new Map();
   const failures = new Map();
@@ -101,22 +103,27 @@ function makeStore(fixtures, journal) {
     relink,
     ...(journal && { close: journal.close }),
   });
+  const later = operation => latency ? (...args) => new Promise((resolve, reject) => setTimeout(() => {
+    try { resolve(operation(...args)); } catch (error) { reject(error); }
+  }, latency)) : operation;
   simulationStores.set(handle, {
     journal,
-    identity: () => installationId,
-    read: env => structuredClone(profiles.get(env)),
-    take(env) {
+    identity: later(() => installationId),
+    read: later(env => structuredClone(profiles.get(env))),
+    take: later(env => {
       const pending = inbox.get(env);
       inbox.delete(env);
       return pending;
-    },
-    write(env, value) {
-      const phase = value.registration ? 'restore' : 'reserve';
+    }),
+    // `failWrite`: 'reserve' fails a write that keeps the credential (sequence
+    // reservation), 'reject' the write of a rejection.
+    write: later((env, value) => {
+      const phase = value.revoked ? 'reject' : 'reserve';
       if (failures.get(env) === phase) throw Error('Escritura simulada fallida.');
       const session = value.registration ?? profiles.get(env)?.registration;
       const saved = journal ? journal.write(env, value, session) : structuredClone(value);
       profiles.set(env, saved);
-    },
+    }),
   });
   return handle;
 }
@@ -148,6 +155,13 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   function connection([env, origin]) {
     let running;
     let deferred;
+    // L38: the credential stays in the store for every request. `session` is
+    // the stored credential as last read by a cycle; `rejected` is a rejection
+    // record not yet durable: until it is written this process never uses the
+    // credential again, and each cycle retries the write before any request.
+    let session;
+    let rejected;
+    let profile;
     const retry = backoff();
     const resolution = backoff();
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
@@ -162,8 +176,24 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       });
     }
 
+    // 401/403 (409 or another generation on heartbeat or discover): persist a
+    // token-less record first, then continue. A crash before it lands leaves
+    // the credential, which the backend rejects again on the next request.
+    async function reject(revoked) {
+      session = undefined;
+      inventory.publish(null);
+      rejected = { ...profile, revoked };
+      try {
+        await store.write(env, rejected);
+      } catch { return 'blocked'; }
+      rejected = undefined;
+      return 'relink';
+    }
+
     async function update() {
       if (duplicated || !validOrigin(origin)) return 'blocked';
+      if (rejected) return reject(rejected.revoked);
+      session = undefined;
       identity ??= Promise.resolve().then(() => store.identity()).catch(error => {
         identity = undefined;
         throw error;
@@ -177,6 +207,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       }
       const pending = await store.take(env);
       const marker = { env, origin, installationId };
+      profile = marker;
       let registration = saved?.registration;
       if (pending == null && saved?.sequence !== undefined) {
         if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0 || saved.sequence === Number.MAX_SAFE_INTEGER) return 'blocked';
@@ -200,36 +231,36 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           registration = await json(response);
           if (!validSession(registration)) return 'relink';
           await store.write(env, { ...marker, registration });
-          if (journal) marker.sequence = store.read(env).sequence;
+          if (journal) marker.sequence = (await store.read(env)).sequence;
           inventory.reset();
         } catch { return 'relink'; }
       }
       if (!registration) return saved ? 'relink' : 'unlinked';
       if (!validSession(registration)) return 'blocked';
 
-      // Reserve before IO, in the same token-free fence as heartbeat. Gaps are safe.
+      // Reserve the sequence before IO, credential included. Gaps are safe.
+      // Without a report due nothing is written.
       const due = inventory.due();
       if (due) {
         marker.sequence = (marker.sequence ?? 0) + 1;
+        await store.write(env, { ...marker, registration });
       }
-      await store.write(env, marker);
+      session = registration;
       const state = await heartbeat(registration);
-      if (state === 'relink') return state;
+      if (state === 'relink') return reject('heartbeat');
       const result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
-      if (result === 'relink') return 'relink';
+      if (result === 'relink') return reject('discover');
       if (result) journal?.quarantine(env, result.observed);
-      if (state === 'online' && !shutdown) await resolve(registration);
-      await store.write(env, { ...marker, registration });
+      if (state === 'online' && !shutdown && await resolve(registration) === 'relink') return reject('attempts');
       if (!shutdown) inventory.publish(result);
-      // A failed restoration must expose the marker on the very next tick.
       if (state === 'offline') retry.fail();
       return state;
     }
 
-    // U2: one bounded read (5 s, at most 32 attempts) after a good heartbeat,
-    // inside the same token-free fence. Backs off while anything stays blocked
-    // or the read fails. Only this installation's records are asked about: BE04
+    // U2: one bounded read (5 s, at most 32 attempts) after a good heartbeat.
+    // Backs off while anything stays blocked or the read fails; a 401/403
+    // rejects the credential. Only this installation's records are asked about: BE04
     // scopes attempts by agent, which a relink of the same installation keeps.
     async function resolve({ agentId, agentToken, sessionGeneration }) {
       if (!journal || !resolution.ready()) return;
@@ -241,7 +272,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         const response = await post('attempts', { sessionGeneration,
           attemptIds: held.map(record => record.proof.attemptId) }, agentToken);
         if (response.status === 200) released = settled(await json(response, 16384), held);
-        else response.body?.cancel().catch(() => {});
+        else {
+          response.body?.cancel().catch(() => {});
+          if ([401, 403].includes(response.status)) return 'relink';
+        }
       } catch { /* doubt: keep every block */ }
       if (released.length) journal.release(env, released);
       if (released.length === held.length) resolution.reset();
@@ -272,36 +306,16 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     }
 
     let processing = 0;
-    let requests = 0;
-    let held;
     async function postAttempt(route, data, token) {
-      // As for heartbeat, remove the durable credential BEFORE authenticated
-      // IO. A crash or failed write after rejection cannot resurrect it.
-      const saved = held ?? store.read(env);
-      if (!saved?.registration || saved.registration.agentToken !== token) throw Error('Sesión inválida.');
-      // Concurrent serials share one credential fence. Only the last reply
-      // may restore it, and a rejection by any peer vetoes restoration.
-      if (!requests) {
-        const { installationId, sequence } = saved;
-        store.write(env, { env, origin, installationId, sequence });
-        held = saved;
+      // No store IO per request. A rejection by any concurrent serial is
+      // persisted before its reply goes on, and stops every peer's next request.
+      if (session?.agentToken !== token) throw Error('Sesión inválida.');
+      const response = await post(route, data, token, 'print-jobs');
+      if ([401, 403].includes(response.status)) {
+        await reject('attempt');
+        journal.quarantine(env);
       }
-      requests++;
-      let response;
-      try {
-        response = await post(route, data, token, 'print-jobs');
-        return response;
-      } finally {
-        requests--;
-        if ([401, 403].includes(response?.status)) {
-          held = undefined;
-          inventory.publish(null);
-          journal.quarantine(env);
-        } else if (!requests && held) {
-          held = undefined;
-          store.write(env, saved);
-        }
-      }
+      return response;
     }
     // A-020: two local time vetoes in a row (e.g. a proxy clock ahead) hold
     // new claims with a growing backoff, so jobs do not burn their starts.
@@ -325,7 +339,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       processing++;
       const work = require('./attempt').processAttempt({
         env, origin, printerId, journal, adapter: simulation.adapter, json, uuid,
-        registration: (held ?? store.read(env))?.registration, bindings: inventory.bindings, canStart,
+        registration: session, bindings: inventory.bindings, canStart,
         post: postAttempt, log, veto,
       }).catch(() => 'pending').finally(() => {
         active.delete(work);

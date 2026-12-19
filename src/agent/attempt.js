@@ -48,7 +48,9 @@ function outcome(result) {
   return { action: 'uncertain', fields: { errorCode } };
 }
 
-const statuses = { ack: ['simulated', 'uncertain'], fail: ['queued', 'failed'], uncertain: ['uncertain'] };
+// A late `fail` outside BE04's window is kept as evidence and answered
+// `uncertain` (API 6423116): recorded, still blocked until a person resolves it.
+const statuses = { ack: ['simulated', 'uncertain'], fail: ['queued', 'failed', 'uncertain'], uncertain: ['uncertain'] };
 const notSent = { outcome: 'definitelyNotSent' };
 const rejected = [401, 403, 404, 409, 422];
 

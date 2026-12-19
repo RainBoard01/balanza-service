@@ -120,41 +120,66 @@ test('missing or malformed heartbeat generation preserves the session through ba
   assert.equal(calls.at(-1).headers.Authorization, `Bearer ${registration.agentToken}`);
 });
 
-test('failed restoration after outage exposes relink without waiting for backoff', async t => {
-  t.mock.method(performance, 'now', () => 0);
+// L38: the credential stays in the store; a cycle without a report writes nothing.
+test('normal and transient cycles keep the stored credential without writing', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
   const { agent, calls, store } = await fixture(t);
   const write = store.write;
+  let writes = 0;
+  store.write = (...args) => {
+    writes++;
+    return write(...args);
+  };
   const service = agent(url => {
     if (url.endsWith('/register')) return enrolled(registration);
-    store.write = () => { throw Error('unavailable'); };
-    return new Response(null, { status: 503 });
+    return calls.length === 2 ? new Response(null, { status: 503 }) : ok();
   });
-  assert.deepEqual(await service.tick(), { production: 'blocked' });
-  store.write = write;
-  assert.deepEqual(await service.tick(), { production: 'relink' });
+  assert.deepEqual(await service.tick(), { production: 'offline' });
+  assert.equal(writes, 2); // the code-exchange marker, then the registration
+  now += 250000;
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(await service.tick(), { production: 'online' });
+    now += 10000;
+  }
+  assert.equal(writes, 2);
+  assert.equal(calls.length, 5);
+  assert.deepEqual((await store.read('production')).registration, registration);
+});
+
+// Crash points around a heartbeat: the next process uses the stored credential.
+test('a crash during or after a heartbeat needs no relink', async t => {
+  const { agent, calls } = await fixture(t);
+  let signal;
+  const inFlight = new Promise(resolve => { signal = resolve; });
+  agent(url => {
+    if (url.endsWith('/register')) return enrolled(registration);
+    signal();
+    return new Promise(() => {});
+  }).tick();
+  await inFlight;
   assert.equal(calls.length, 2);
+  assert.deepEqual(await agent(ok).tick(), { production: 'online' }); // crash during, then after
+  assert.deepEqual(await agent(ok).tick(), { production: 'online' });
+  assert.equal(calls.length, 4);
+  for (const call of calls.slice(1)) assert.equal(call.headers.Authorization, `Bearer ${registration.agentToken}`);
 });
 
 test('shutdown rejects new cycles until outstanding work finishes even after timeout', async t => {
-  const { agent, store, calls } = await fixture(t);
+  const { agent, calls } = await fixture(t);
   const intervals = new Set();
   t.mock.method(global, 'setInterval', run => intervals.add(run) && run);
   t.mock.method(global, 'clearInterval', run => intervals.delete(run));
   let signal, resume;
-  const restoring = new Promise(resolve => { signal = resolve; });
+  const inFlight = new Promise(resolve => { signal = resolve; });
   const pause = new Promise(resolve => { resume = resolve; });
-  const write = store.write;
   const service = agent(url => {
     if (url.endsWith('/register')) return enrolled(registration);
-    store.write = async (...args) => {
-      signal();
-      await pause;
-      return write(...args);
-    };
-    return ok();
+    signal();
+    return pause.then(ok);
   }, { production, training });
   const tick = service.start();
-  await restoring;
+  await inFlight;
   const deadlines = [];
   t.mock.method(global, 'setTimeout', fire => deadlines.push(fire));
   t.mock.method(global, 'clearTimeout', () => {});
@@ -186,23 +211,18 @@ test('shutdown rejects new cycles until outstanding work finishes even after tim
 });
 
 for (const timeout of [false, true]) {
-  test(`stop drains pending credential restoration, timeout=${timeout}`, async t => {
-    const { agent, store, calls } = await fixture(t);
+  test(`stop drains an in-flight heartbeat, timeout=${timeout}`, async t => {
+    const { agent, calls } = await fixture(t);
     let signal, resume;
-    const restoring = new Promise(resolve => { signal = resolve; });
+    const inFlight = new Promise(resolve => { signal = resolve; });
     const pause = new Promise(resolve => { resume = resolve; });
-    const write = store.write;
     const service = agent(url => {
       if (url.endsWith('/register')) return enrolled(registration);
-      store.write = async (...args) => {
-        signal();
-        await pause;
-        return write(...args);
-      };
-      return ok();
+      signal();
+      return pause.then(ok);
     });
     const tick = service.start();
-    await restoring;
+    await inFlight;
     let deadline;
     t.mock.method(global, 'setTimeout', (fire, ms) => (deadline = { fire, ms }));
     const clear = t.mock.method(global, 'clearTimeout', () => {});
@@ -221,6 +241,31 @@ for (const timeout of [false, true]) {
     assert.equal(calls.length, 2);
   });
 }
+
+// A service manager kills the process after stop() timed out (15 s) with a
+// heartbeat in flight: the next process needs no relink.
+test('a stop that times out mid-request leaves the credential usable', async t => {
+  const { agent, calls } = await fixture(t);
+  let signal;
+  const inFlight = new Promise(resolve => { signal = resolve; });
+  const service = agent(url => {
+    if (url.endsWith('/register')) return enrolled(registration);
+    signal();
+    return new Promise(() => {});
+  });
+  service.start();
+  await inFlight;
+  let deadline;
+  t.mock.method(global, 'setTimeout', fire => (deadline = fire));
+  t.mock.method(global, 'clearTimeout', () => {});
+  const drain = service.stop();
+  deadline();
+  assert.equal(await drain, false);
+  t.mock.restoreAll();
+  assert.deepEqual(await agent(ok).tick(), { production: 'online' });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].headers.Authorization, `Bearer ${registration.agentToken}`);
+});
 
 test('same installation, independent concurrent sessions and restart without re-registration', async t => {
   const { agent, inbox, calls } = await fixture(t);
@@ -267,26 +312,71 @@ for (const status of [401, 403, 409]) {
   });
 }
 
+const rejectWith = rejection => (rejection === 'generation'
+  ? Response.json({ sessionGeneration: 2, lastHeartbeatAt: new Date().toISOString() })
+  : new Response(null, { status: rejection }));
+
+// L38: a rejection is persisted (no secret) before anything continues. If that
+// write fails the profile is blocked, the credential is not used again in this
+// process and every cycle retries the write before any request.
 for (const rejection of [401, 403, 409, 'generation']) {
-  test(`restart cannot reuse session after ${rejection} when writes fail from response onward`, async t => {
+  test(`an unwritable ${rejection} rejection blocks and is retried before any request`, async t => {
     const { agent, calls, store } = await fixture(t);
     const write = store.write;
+    let failing = false;
+    let tries = 0;
+    store.write = async (env, value) => {
+      if (!failing) return write(env, value);
+      tries++;
+      throw Error('storage unavailable');
+    };
     const service = agent(url => {
       if (url.endsWith('/register')) return enrolled(registration);
-      store.write = () => { throw Error('storage unavailable'); };
-      return rejection === 'generation'
-        ? Response.json({ sessionGeneration: 2, lastHeartbeatAt: new Date().toISOString() })
-        : new Response(null, { status: rejection });
+      failing = true;
+      return rejectWith(rejection);
     });
-    const result = await service.tick();
-    store.write = write;
-    assert.deepEqual(await agent(ok).tick(), { production: 'relink' });
-    assert.deepEqual(result, { production: 'relink' });
+    assert.deepEqual(await service.tick(), { production: 'blocked' });
+    assert.deepEqual(await service.tick(), { production: 'blocked' });
+    assert.equal(tries, 2);
     assert.equal(calls.length, 2);
+    failing = false;
+    assert.deepEqual(await service.tick(), { production: 'relink' });
+    const saved = await store.read('production');
+    assert.equal(saved.registration, undefined);
+    assert.equal(saved.revoked, 'heartbeat');
+    assert.ok(!JSON.stringify(saved).includes(registration.agentToken));
+    assert.deepEqual(await agent(ok).tick(), { production: 'relink' });
+    assert.equal(calls.length, 2);
+  });
+
+  test(`a crash after ${rejection} before the rejection lands: the next start is rejected again and persists it`, async t => {
+    const { agent, calls, store } = await fixture(t);
+    const write = store.write;
+    let crashed = false;
+    let signal;
+    const writing = new Promise(resolve => { signal = resolve; });
+    store.write = (env, value) => {
+      if (!crashed) return write(env, value);
+      signal(value);
+      return new Promise(() => {});
+    };
+    agent(url => {
+      if (url.endsWith('/register')) return enrolled(registration);
+      crashed = true;
+      return rejectWith(rejection);
+    }).tick();
+    assert.equal((await writing).revoked, 'heartbeat');
+    assert.equal(calls.length, 2);
+    store.write = write;
+    assert.equal((await store.read('production')).registration.agentToken, registration.agentToken);
+    assert.deepEqual(await agent(() => rejectWith(rejection)).tick(), { production: 'relink' });
+    assert.equal((await store.read('production')).registration, undefined);
+    assert.deepEqual(await agent(ok).tick(), { production: 'relink' }); // after the rejection landed
+    assert.equal(calls.length, 3);
   });
 }
 
-test('unwritable fence prevents only that profile from sending; transient failure preserves session', async t => {
+test('an unwritable store does not stop heartbeats with the stored credential; a peer is independent', async t => {
   const { agent, calls, store, inbox } = await fixture(t);
   const setup = agent(url => url.endsWith('/register') ? enrolled(registration) : new Response(null, { status: 503 }));
   assert.deepEqual(await setup.tick(), { production: 'offline' });
@@ -298,26 +388,11 @@ test('unwritable fence prevents only that profile from sending; transient failur
   };
   const service = agent(url => url.endsWith('/register')
     ? enrolled({ ...registration, agentToken: 'B'.repeat(43) }) : ok(), { production, training });
-  assert.deepEqual(await service.tick(), { production: 'blocked', training: 'online' });
-  assert.equal(calls.filter(c => c.url.startsWith(production)).length, 2);
-  store.write = write;
-  assert.deepEqual(await agent(ok).tick(), { production: 'online' });
+  assert.deepEqual(await service.tick(), { production: 'online', training: 'online' });
+  const beats = calls.filter(c => c.url === `${production}/api/print-agents/heartbeat`);
+  assert.equal(beats.length, 2);
+  assert.equal(beats[1].headers.Authorization, `Bearer ${registration.agentToken}`);
   assert.equal(calls.length, 5);
-  assert.equal(calls[4].headers.Authorization, `Bearer ${registration.agentToken}`);
-});
-
-test('failure restoring after successful heartbeat leaves only a relink marker', async t => {
-  const { agent, calls, store } = await fixture(t);
-  const write = store.write;
-  const service = agent(url => {
-    if (url.endsWith('/register')) return enrolled(registration);
-    store.write = () => { throw Error('storage unavailable'); };
-    return ok();
-  });
-  assert.deepEqual(await service.tick(), { production: 'blocked' });
-  store.write = write;
-  assert.deepEqual(await agent(ok).tick(), { production: 'relink' });
-  assert.equal(calls.length, 2);
 });
 
 for (const failure of ['lost', 'save', 'invalid']) {

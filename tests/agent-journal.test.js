@@ -95,14 +95,14 @@ for (const [scenario, sends, last] of [
   assert.equal(next.sends, scenario === 'failClaim' ? 1 : 0);
 });
 
-test('a failed credential restore after renew prevents send and drops the unsent start on relink', t => {
+// L38: the credential stays stored during requests. A crash while start is in
+// flight needs no relink; the stored credential is used on the next start.
+test('a crash while start is in flight keeps the credential: no relink, reported not sent', t => {
   const options = sandbox(t);
-  const first = child(options, 'failRestore', 1);
-  assert.equal(first.routes.at(-1), 'renew');
-  assert.equal(first.sends, 0);
-  const next = child(options, 'failRestore', 2);
-  assert.deepEqual(next.routes, []);
-  assert.equal(next.result, 'blocked');
+  assert.deepEqual(child(options, 'crashInFlight', 1), { sends: 0 });
+  const next = child(options, 'crashStarting', 2);
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'fail']);
+  assert.equal(next.result, 'queued');
   assert.equal(next.sends, 0);
 });
 
@@ -285,15 +285,21 @@ test('an ambiguous serial permanently fences a pending receipt', t => {
   assert.equal(child(options, 'lostAck', 3).result, 'quarantined');
 });
 
-for (const status of [401, 403]) test('attempt ' + status + ' survives failed persistence after rejection', t => {
+// L38: a rejection that could not be written leaves the credential, which the
+// backend rejects again on the next start; that rejection is persisted before
+// anything else and the credential is never used again (never resurrected).
+for (const status of [401, 403]) test('attempt ' + status + ' with an unwritable rejection is rejected again and relinks', t => {
   const options = sandbox(t);
   const first = child(options, 'deny' + status, 1);
   assert.equal(first.routes.at(-1), 'ack');
   assert.equal(first.sends, 1);
-  const restart = child(options, 'lostAck', 2);
+  const rejected = child(options, 'revoked', 2);
+  assert.deepEqual(rejected.routes, ['heartbeat']);
+  assert.equal(rejected.result, 'quarantined');
+  const restart = child(options, 'lostAck', 3);
   assert.deepEqual(restart.routes, []);
   assert.equal(restart.result, 'quarantined');
-  assert.equal(restart.sends, 0);
+  assert.equal(rejected.sends + restart.sends, 0);
 });
 
 test('lost claim reuses request ID, recovers once, sends one snapshot', t => {

@@ -123,7 +123,7 @@ for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409',
     const prod = work(printerId, 'simulated', { lease: 5000 });
     const { agent, routes, adapter } = await setup(t)({
       prod: { ...prod, claim: [prod.claim, { status: 204 }], ...(fail && { fail }) } });
-    publication(t, routes, 'prod:renew', { 2: stall(t, 10000) });
+    publication(t, routes, 'prod:renew', { 1: stall(t, 10000) });
     assert.equal(await agent.processOne('production', printerId), expected);
     assert.equal(adapter.sendCount(), 0);
     assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
@@ -133,7 +133,8 @@ for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409',
 }
 
 // Run `fault` around the n-th journal publication after `route` was requested.
-// After claim: credential restore, `starting`; after renew: restore, `sending`.
+// After claim the first is `starting`; after renew, `sending` (L38: no
+// credential writes around requests).
 function publication(t, routes, route, faults) {
   const rename = fs.renameSync;
   let count = 0;
@@ -154,6 +155,13 @@ function stall(t, ms = 60000) {
     skew = ms;
     return result;
   };
+}
+
+// The monotonic clock jumps `ms` once `route` was requested: a stall between
+// that reply and the next check, with no publication in between.
+function jump(t, routes, route, ms = 60000) {
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, 'now', () => now() + (routes().includes(route) ? ms : 0));
 }
 
 // The agent's wall clock runs `skew` ms off the server's.
@@ -192,7 +200,7 @@ for (const [ms, expected, sends] of [[1500, 'simulated', 1], [2500, 'queued', 0]
     const at = Date.UTC(2030, 0, 1);
     const renew = { body: { ...prod.renew.body, leaseUntil: new Date(at + 4000).toISOString() }, date: new Date(at).toUTCString() };
     const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, renew } });
-    publication(t, routes, 'prod:renew', { 2: stall(t, ms) });
+    publication(t, routes, 'prod:renew', { 1: stall(t, ms) });
     assert.equal(await agent.processOne('production', printerId), expected);
     assert.equal(adapter.sendCount(), sends);
   });
@@ -203,7 +211,7 @@ for (const [name, options] of [['the start lease', { lease: 5000, renew: 60000 }
   test(`a renew without Date keeps ${name} as the deadline`, async t => {
     const prod = work(printerId, 'simulated', options);
     const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, renew: { ...prod.renew, date: null } } });
-    publication(t, routes, 'prod:renew', { 2: stall(t, 10000) });
+    publication(t, routes, 'prod:renew', { 1: stall(t, 10000) });
     assert.equal(await agent.processOne('production', printerId), 'queued');
     assert.equal(adapter.sendCount(), 0);
     assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
@@ -215,11 +223,9 @@ test('a deadline is anchored when the renew left, not when its reply arrived', a
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId, 'simulated', { renew: 8000 }) });
   const now = performance.now.bind(performance);
   let skew = 0;
-  t.mock.method(performance, 'now', () => now() + skew);
-  // After start: credential restore, then the removal inside the renew request
-  // (4 s in flight), restore, and the sending fence (3.5 s more).
-  publication(t, routes, 'prod:start', { 2: write => { skew = 4000; return write(); },
-    4: write => { const result = write(); skew = 7500; return result; } });
+  // The renew request is 4 s in flight; the sending fence takes 3.5 s more.
+  t.mock.method(performance, 'now', () => now() + (skew || (routes().includes('prod:renew') ? 4000 : 0)));
+  publication(t, routes, 'prod:renew', { 1: write => { const result = write(); skew = 7500; return result; } });
   assert.equal(await agent.processOne('production', printerId), 'queued');
   assert.equal(adapter.sendCount(), 0);
 });
@@ -256,7 +262,7 @@ for (const [name, options] of [['the job expiry', { expires: 5000 }], ['the rene
       const prod = work(printerId, 'simulated', options);
       const { agent, routes, adapter } = await setup(t)({ prod });
       wallClock(t, skew);
-      publication(t, routes, 'prod:renew', { 2: stall(t, 10000) });
+      publication(t, routes, 'prod:renew', { 1: stall(t, 10000) });
       assert.equal(await agent.processOne('production', printerId), 'queued');
       assert.equal(adapter.sendCount(), 0);
       assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
@@ -286,7 +292,7 @@ for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409',
   test('the inventory window closing before the renew lease reports definitelyNotSent: ' + name, async t => {
     const prod = work(printerId);
     const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, ...(fail && { fail }) } });
-    publication(t, routes, 'prod:renew', { 1: stall(t) });
+    jump(t, routes, 'prod:renew');
     assert.equal(await agent.processOne('production', printerId), expected);
     assert.equal(adapter.sendCount(), 0);
     assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
@@ -296,7 +302,7 @@ for (const [name, fail, expected] of [['accepted', undefined, 'queued'], ['409',
 // JD-A-007: each ownership recheck after claim has its own observable effect.
 test('ownership lost before the starting fence keeps only the unsent claim', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
-  publication(t, routes, 'prod:claim', { 1: stall(t) });
+  jump(t, routes, 'prod:claim');
   assert.equal(await agent.processOne('production', printerId), 'pending');
   assert.deepEqual(routes(), ['prod:claim']);
   assert.equal(adapter.sendCount(), 0);
@@ -304,7 +310,7 @@ test('ownership lost before the starting fence keeps only the unsent claim', asy
 
 test('ownership lost at the starting fence never calls start', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
-  publication(t, routes, 'prod:claim', { 2: stall(t) });
+  publication(t, routes, 'prod:claim', { 1: stall(t) });
   assert.equal(await agent.processOne('production', printerId), 'queued');
   assert.deepEqual(routes(), ['prod:claim', 'prod:fail']);
   assert.equal(adapter.sendCount(), 0);
@@ -313,7 +319,7 @@ test('ownership lost at the starting fence never calls start', async t => {
 // JD-A-016: the ownership recheck alone, with time left on the lease.
 test('ownership lost at the sending fence vetoes with 2 minutes left on the lease', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId, 'simulated', { lease: 120000 }) });
-  publication(t, routes, 'prod:renew', { 2: stall(t, 40000) });
+  publication(t, routes, 'prod:renew', { 1: stall(t, 40000) });
   assert.equal(await agent.processOne('production', printerId), 'queued');
   assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
   assert.equal(adapter.sendCount(), 0);
@@ -321,7 +327,7 @@ test('ownership lost at the sending fence vetoes with 2 minutes left on the leas
 
 test('ownership lost while the sending fence is published never sends', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
-  publication(t, routes, 'prod:renew', { 2: stall(t) });
+  publication(t, routes, 'prod:renew', { 1: stall(t) });
   assert.equal(await agent.processOne('production', printerId), 'queued');
   assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
   assert.equal(adapter.sendCount(), 0);
@@ -331,8 +337,10 @@ test('ownership lost before the sending fence never publishes an ambiguous fence
   const open = setup(t);
   const prod = work(printerId);
   const first = await open({ prod });
-  // Then the next two publications: the second one fails and closes the journal.
-  publication(t, first.routes, 'prod:renew', { 1: stall(t), 3: () => { throw Error('No se pudo publicar.'); } });
+  // Ownership lapses after renew; the second publication (after `receipt`, or
+  // after an ambiguous `sending`) fails and closes the journal.
+  jump(t, first.routes, 'prod:renew');
+  publication(t, first.routes, 'prod:renew', { 2: () => { throw Error('No se pudo publicar.'); } });
   assert.equal(await first.agent.processOne('production', printerId), 'pending');
   t.mock.restoreAll();
   const next = await open({ prod, sequence: 2 });
@@ -397,8 +405,8 @@ test('poll reports a starting record whose printer left the inventory as not sen
   const open = setup(t);
   const prod = work(printerId);
   const initial = await open({ prod });
-  // After claim: credential restore, `starting`, then the removal before start fails.
-  publication(t, initial.routes, 'prod:claim', { 3: () => { throw Error('No se pudo publicar.'); } });
+  // `starting` is durable; the `sending` publication fails.
+  publication(t, initial.routes, 'prod:renew', { 1: () => { throw Error('No se pudo publicar.'); } });
   assert.equal(await initial.agent.processOne('production', printerId), 'pending');
   t.mock.restoreAll();
   const gone = await open({ devices: [], prod, sequence: 2 });
@@ -558,24 +566,30 @@ test('stopping while the claim reply is read: no start, the reservation stays un
 });
 
 // JD-A-007: an inventory cycle and an attempt never overlap.
-// The cycle withdraws the inventory when it starts; ask right after it
-// republishes it (its last write), before the cycle ends.
+// The cycle withdraws the inventory when it starts; ask as soon as it
+// republishes it (after the resolution check), before the cycle ends.
 test('an attempt requested while a tick runs is blocked, even with the inventory published', async t => {
   const discover = [1, 2].map(sequence => ({ body: { sessionGeneration: 1, sequence,
     devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }] } }));
   const { agent, routes, adapter, calls } = await setup(t)({ prod: { ...work(printerId), discover }, trainees: null });
-  const rename = fs.renameSync;
+  const now = performance.now.bind(performance);
   let attempt;
   let visible;
-  t.mock.method(fs, 'renameSync', (...args) => {
-    const result = rename(...args);
+  t.mock.method(performance, 'now', () => {
+    // The first clock read after the second report is the resolution check.
     if (!attempt && calls().filter(call => call === 'discover').length === 2) {
-      attempt = new Promise(resolve => queueMicrotask(() => queueMicrotask(() => {
-        visible = agent.bindings('production').size;
-        resolve(agent.processOne('production', printerId));
-      })));
+      attempt = new Promise((resolve, reject) => {
+        let left = 20;
+        const check = () => {
+          visible = agent.bindings('production').size;
+          if (visible) resolve(agent.processOne('production', printerId));
+          else if (--left) queueMicrotask(check);
+          else reject(Error('El inventario no se publicó.'));
+        };
+        queueMicrotask(check);
+      });
     }
-    return result;
+    return now();
   });
   assert.deepEqual(await agent.tick(), { production: 'online' });
   assert.equal(await attempt, 'blocked');

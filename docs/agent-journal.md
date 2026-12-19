@@ -48,13 +48,13 @@ solo en serializar, cifrar y escribir, antes de fsync).
 Costo de un commit (cifrado, escritura, fsync del archivo, renombrado y fsync del
 directorio de todo el snapshot), medido en macOS/APFS con Node 24 y 50 commits:
 mediana 6 ms, p95 6–9 ms, máximo 10 ms, casi igual con 0, 256, 1024 o 4096
-marcas: domina fsync. Un intento completo publica unas 13 veces (barrera de
-credencial antes y después de cada una de las 4 solicitudes, `claim`,
-`starting`, `sending`, `receipt` y el cierre) y un ciclo de inventario 2. Falta
-medirlo en la PC Windows de pruebas antes de T8 (FlushFileBuffers en disco
-mecánico puede superar 20 ms por commit); si supera ~20 ms, la mitigación
-propuesta es juntar en un solo commit la barrera de credencial y la fase que la
-sigue, manteniendo el orden «confirmar antes de la llamada».
+marcas: domina fsync. Desde U5 (L38) la credencial queda guardada y no se
+escribe alrededor de cada solicitud: un intento completo publica 5 veces
+(`claim`, `starting`, `sending`, `receipt` y el cierre; antes 13, con la barrera
+de credencial antes y después de cada una de las 4 solicitudes) y un ciclo de
+inventario 1 (la reserva de secuencia; antes 2), o ninguna si no corresponde
+inventario. La medición en Windows (L41) se hizo con la versión anterior:
+repetirla con esta.
 
 Notas de Windows que quedan para T8 (el diario es solo de simulación):
 
@@ -89,10 +89,15 @@ simulación: no protege contra la restauración de un backup ni contra un disco
 que mienta sobre fsync.
 
 El origen queda reservado a su perfil: cambiarlo de entorno no reinicia la
-secuencia ni permite eludir la revocación. Antes de cada solicitud de intento
-se confirma el perfil sin credencial; un 401/403 impide restaurarla aunque falle
-la escritura posterior. Si el proceso cae con esa barrera activa, se exige un
-nuevo vínculo. Un error de papel con la misma titularidad solo aplaza el recibo
+secuencia ni permite eludir la revocación. La credencial queda guardada durante
+las solicitudes de intento (L38): no hay escrituras del perfil alrededor de
+ellas. Un 401/403 persiste primero un rechazo sin token (`revoked`) y recién
+entonces sigue el intento (descarte o cuarentena); si esa escritura falla, el
+perfil queda `blocked`, este proceso no vuelve a usar la credencial y cada ciclo
+reintenta la escritura antes de cualquier solicitud. Una caída con una solicitud
+en vuelo no exige un nuevo vínculo: la credencial guardada se usa y la primera
+solicitud la valida; si estaba rechazada, el backend la vuelve a rechazar y
+recién ahí se persiste el rechazo y se pide `relink`. Un error de papel con la misma titularidad solo aplaza el recibo
 hasta recuperar disponibilidad. Serie ambigua, conflicto o cambio de titularidad
 mantienen la cuarentena.
 
@@ -133,8 +138,9 @@ escalonados, el mayor intervalo medido es 25 s (antes, más de 30 s).
 Cada ronda examina primero producción y, cuando terminó su parte, capacitación
 (una cola vacía libera la serie enseguida). Una serie solo admite un intento a la vez,
 desde antes del claim hasta la respuesta final. Otras series progresan en paralelo.
-Las solicitudes simultáneas de un perfil comparten la barrera de credenciales:
-un rechazo invalida la restauración por cualquier otra respuesta. Antes de entrar
+Las solicitudes simultáneas de un perfil comparten la credencial guardada: el
+rechazo que recibe cualquiera de ellas se persiste antes de que esa respuesta
+siga, y la siguiente solicitud de cualquier otra serie ya no la usa. Antes de entrar
 en start se vuelve a comprobar la prioridad. Un intento iniciado tiene preferencia
 para conciliación sin envío, incluso tras reiniciar con otro UUID de impresora.
 
@@ -198,7 +204,10 @@ dispositivos sintéticos `sim:<número>`.
    con `definitelyNotSent`. Solo `definitelyNotSent` da lugar a `fail` con
    `TRANSPORT_PRE_SEND`; el backend decide `queued` o `failed`, también si llega
    después de que su barrido dejó el trabajo `uncertain` por lease vencido
-   (no envío tardío de BE04, mismo intento).
+   (no envío tardío de BE04, mismo intento, dentro de
+   `PRINTING_LATE_NOT_SENT_WINDOW_MS`). Fuera de esa ventana BE04 lo guarda como
+   evidencia y responde 200 `uncertain`: el agente deja el intento `uncertain`
+   (impresora bloqueada) hasta la resolución humana, nunca lo da por terminado.
 5. Resultado y prueba se confirman antes de `ack`, `fail` o `uncertain`. Tras
    respuesta perdida solo se repite el mismo recibo y se valida el resultado
    inmutable. `simulated` no confirma impresión. BE04 acepta un resultado con la
@@ -214,7 +223,7 @@ en disco antes de la llamada que la sigue.
 | `claim` | claim (con `requestId`) | No | 204 o snapshot vencido: termina. 401/403/404/409/422, snapshot inválido o intento ya terminado: se descarta. Respuesta perdida: se repite el mismo `requestId`. Cambio de titularidad o sesión: se descarta. Nunca `uncertain` ni `quarantined`. |
 | `starting` | start y renew | No | Start rechazado o 401/403: se descarta. Cualquier otra interrupción (respuesta perdida, lease inválido, titularidad perdida, caída del proceso, 409 al renovar, generación nueva): recibo `fail` con `definitelyNotSent`. Excepción: sin flush de directorio y tras una parada no limpia, se trata como `sending` (X2). Nunca `quarantined`. |
 | `sending` | la única llamada al simulador | Sí, desde aquí | Lease, vencimiento o titularidad vencidos antes de llamar: `fail` con `definitelyNotSent`. Resultado `accepted`: `ack`; `definitelyNotSent`: `fail`; otro resultado, excepción o caída: `uncertain`. |
-| `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain`: pasa a `uncertain`. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista, no aparezca, aparezca offline/deshabilitada o con otra generación (AC10, R1-002). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio real de titularidad de un recibo que no es `fail`: `quarantined`. |
+| `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain` (también a un `fail`: BE04 guarda un no envío tardío fuera de `PRINTING_LATE_NOT_SENT_WINDOW_MS` solo como evidencia): pasa a `uncertain`, registrado pero bloqueado hasta la resolución humana. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista, no aparezca, aparezca offline/deshabilitada o con otra generación (AC10, R1-002). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio real de titularidad de un recibo que no es `fail`: `quarantined`. |
 | `uncertain` | — | Quizás | Bloqueo persistente: BE04 tiene el trabajo `uncertain` para este intento. Solo lo libera la regla de resolución. |
 | `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, la serie bajo otra impresora, otra serie en el puerto, serie ambigua o en conflicto, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
 
@@ -224,8 +233,8 @@ serie compartida con producción.
 
 ## Regla de resolución (U2)
 
-En cada ciclo de inventario, después de un heartbeat correcto y dentro de la
-misma barrera sin credencial, el agente consulta `POST /api/print-agents/attempts`
+En cada ciclo de inventario, después de un heartbeat correcto, el agente
+consulta `POST /api/print-agents/attempts`
 con los intentos bloqueados de ese entorno (como máximo 32 por lectura, 5 s de
 espera). Solo pregunta por entradas del mismo origen y del mismo `agentId` que la
 sesión vigente. Si algo sigue bloqueado o la lectura falla, espera más antes de
@@ -239,7 +248,8 @@ trabajo, y ese trabajo ya **no** está `claimed`, `printing` o `uncertain` con
 este intento: una persona lo resolvió (`confirmed` o `failed`), o BE04 lo volvió
 a poner en cola, lo falló, lo venció o lo asignó a otro intento. Con
 `found: false`, otro trabajo, un estado desconocido, una respuesta malformada,
-un error HTTP o sin respuesta, el bloqueo se mantiene. Liberar nunca reenvía: el
+un error HTTP o sin respuesta, el bloqueo se mantiene. Un 401/403 a esta
+consulta persiste el rechazo de la credencial como cualquier otro (`relink`). Liberar nunca reenvía: el
 intento queda terminado y un claim que lo repita se descarta sin enviar.
 
 Identidad tras un nuevo vínculo: BE04 identifica al agente por instalación. Volver

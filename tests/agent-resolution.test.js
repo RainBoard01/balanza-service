@@ -153,6 +153,38 @@ for (const [name, reply] of [
   });
 }
 
+// L38: a rejected credential on the read is persisted as a rejection (relink).
+for (const status of [401, 403]) {
+  test(`a ${status} to the resolution read persists the rejection and keeps the block`, async t => {
+    const open = setup(t);
+    const w = await uncertain(open);
+    const next = await open({ sequence: 2, prod: { attempts: { status } } });
+    assert.deepEqual(next.states, { production: 'relink' });
+    assert.equal(await next.agent.processOne('production', printerId), 'uncertain');
+    const after = await open({ sequence: 3, prod: { attempts: confirmed(w) } });
+    assert.deepEqual(after.states, { production: 'relink' });
+    assert.deepEqual(after.routes(), []);
+  });
+}
+
+// L40/L43 (API 6423116): a late not-sent `fail` outside the window is kept as
+// evidence and answered 200 `uncertain`: recorded, still blocked for a person.
+test('a fail answered uncertain keeps the printer blocked until the human resolution', async t => {
+  const open = setup(t);
+  const w = work(printerId);
+  const first = await open({ prod: { ...w.routes, renew: { status: 409 },
+    fail: { body: { ...w.job, status: 'uncertain' } } } });
+  assert.equal(await first.agent.processOne('production', printerId), 'uncertain');
+  assert.equal(await first.agent.processOne('production', printerId), 'uncertain');
+  assert.deepEqual(first.routes().slice(2), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+  const waiting = await open({ sequence: 2, prod: { attempts: answer(w, [item(w)]) } });
+  assert.deepEqual(waiting.routes(), ['prod:heartbeat', 'prod:discover', 'prod:attempts']);
+  assert.equal(await waiting.agent.processOne('production', printerId), 'uncertain');
+  const resolved = await open({ sequence: 3, prod: { attempts: confirmed(w) } });
+  assert.equal(await resolved.agent.processOne('production', printerId), 'empty');
+  assert.equal(first.adapter.sendCount() + waiting.adapter.sendCount() + resolved.adapter.sendCount(), 0);
+});
+
 test('the read follows a successful heartbeat and never replaces it', async t => {
   const open = setup(t);
   const w = await uncertain(open);

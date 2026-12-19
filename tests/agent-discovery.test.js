@@ -186,18 +186,20 @@ test('agent recreation resumes independent profile counters without exposing cre
   assert.deepEqual(sequences(training), [1, 2]);
 });
 
-test('reservation precedes POST; failed restoration cannot publish a binding or replay credentials', async () => {
+test('reservation precedes POST; an unwritable rejection publishes no binding and stops the credential', async () => {
   const denied = fixture({ production }, {}, { production: { failWrite: 'reserve' } });
   assert.deepEqual(await denied.agent().tick(), { production: 'blocked' });
   assert.deepEqual(denied.request.history(), []);
   assert.deepEqual(denied.store.status('production'), { sequence: undefined, linked: true });
-  const f = fixture({ production }, {}, { production: { failWrite: 'restore' } });
+  // L38: the reservation keeps the credential; a 401 to discover is persisted
+  // as a rejection first. Unwritable: blocked, and no further request.
+  const f = fixture({ production }, { production: [{ status: 401 }] }, { production: { failWrite: 'reject' } });
   const agent = f.agent();
   assert.deepEqual(await agent.tick(), { production: 'blocked' });
-  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: false });
+  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: true });
   assert.equal(agent.bindings('production').size, 0);
-  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
-  assert.equal(f.reports.length, 1);
+  assert.deepEqual(await agent.tick(), { production: 'blocked' });
+  assert.equal(f.beats.length + f.reports.length, 2);
 });
 
 test('exhaustion blocks all requests even with discovery disabled', async () => {

@@ -75,18 +75,17 @@ async function run(options, scenario, sequence) {
   }
   const agent = createAgent({ origins, request, store, discovery: { mode: 'simulator', adapter } });
   await agent.tick();
-  if (require.main === module && ['crash', 'crashStarting', 'failClaim', 'failSending', 'failOutcome', 'failRestore', 'deny401', 'deny403'].includes(scenario) && sequence === 1) {
+  if (require.main === module && ['crash', 'crashStarting', 'failClaim', 'failSending', 'failOutcome', 'deny401', 'deny403'].includes(scenario) && sequence === 1) {
     // Intercept publication only inside this disposable child, after the
-    // encrypted temporary file is complete but before it replaces the fence.
+    // encrypted temporary file is complete but before it replaces the snapshot.
     const fs = require('node:fs');
     const rename = fs.renameSync;
-    let restoredRenewal = false;
-    let afterClaim = 0;
     fs.renameSync = (...args) => {
-      // After claim: credential restore, `starting` fence, then the credential
-      // removal before start. Die there: `starting` is durable, start never left.
-      if (scenario === 'crashStarting' && request.history().some(entry => entry.url.endsWith('/claim')) &&
-          ++afterClaim === 3) {
+      const after = route => request.history().some(entry => entry.url.endsWith('/' + route));
+      // The first publication after claim is `starting`: let it land, then
+      // die before start leaves.
+      if (scenario === 'crashStarting' && after('claim')) {
+        rename(...args);
         fs.writeSync(1, JSON.stringify({ sends: adapter.sendCount() }));
         process.exit(0);
       }
@@ -94,19 +93,22 @@ async function run(options, scenario, sequence) {
         fs.writeSync(1, JSON.stringify({ sends: adapter.sendCount() }));
         process.exit(0);
       }
-      if (scenario.startsWith('deny') && request.history().some(entry => entry.url.endsWith('/ack'))) {
-        throw Error('Escritura tras rechazo fallida.');
-      }
-      const renewed = request.history().some(entry => entry.url.endsWith('/renew'));
-      // Renew now restores the credential before the sending fence. Keep
-      // this fault at the original pre-send publication, not that restore.
-      if (scenario === 'failSending' && renewed && !restoredRenewal) {
-        restoredRenewal = true;
-        return rename(...args);
-      }
-      if (scenario === 'failClaim' || (['failSending', 'failRestore'].includes(scenario) && renewed) ||
+      // The rejection after the 401/403 to ack cannot be written (L38).
+      if (scenario.startsWith('deny') && after('ack')) throw Error('Escritura tras rechazo fallida.');
+      if (scenario === 'failClaim' || (scenario === 'failSending' && after('renew')) ||
           (scenario === 'failOutcome' && adapter.sendCount())) throw Error('No se pudo publicar.');
       return rename(...args);
+    };
+  }
+  if (require.main === module && scenario === 'crashInFlight') {
+    // Die once BE04 answered start, before the reply reaches the agent.
+    const json = Response.json;
+    Response.json = (body, init) => {
+      if (request.history().at(-1)?.url.endsWith('/start')) {
+        require('node:fs').writeSync(1, JSON.stringify({ sends: adapter.sendCount() }));
+        process.exit(0);
+      }
+      return json(body, init);
     };
   }
   if (scenario === 'idleCrash') { // tick only, never stop(): an unclean end
