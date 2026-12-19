@@ -49,8 +49,18 @@ function backoff() {
       delay = 10000;
       retryAt = 0;
     },
+    // A fixed wait that is not a failure: the next failure starts the growth over.
+    hold(ms) {
+      delay = 10000;
+      retryAt = performance.now() + ms;
+    },
   };
 }
+
+// D10 (T9d): an answered resolution read that leaves records blocked is asked
+// again after 15 s (every second 10 s cycle, ≤ 4/min against the API's 60/min),
+// so a person's late decision frees the printer within ~20 s.
+const recheck = 15000;
 
 // Only the opaque handle crosses the test boundary. Reusing it across agent
 // instances retains the same installation, credential, rejection and counters.
@@ -338,7 +348,8 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     }
 
     // U2: one bounded read (5 s, at most 32 attempts) after a good heartbeat.
-    // Backs off while anything stays blocked or the read fails; a 401/403
+    // A valid answer that leaves anything blocked waits `recheck` (D10); only a
+    // failed read (transport, HTTP, malformed reply) backs off; a 401/403
     // rejects the credential. Only this installation's records are asked about: BE04
     // scopes attempts by agent, which a relink of the same installation keeps.
     async function resolve({ agentId, agentToken, sessionGeneration }) {
@@ -346,7 +357,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const held = journal.blocked(env).filter(record => record.origin === origin && record.agentId === agentId)
         .slice(0, 32);
       if (!held.length) return resolution.reset();
-      let released = [];
+      let released = null;
       try {
         const response = await post('attempts', { sessionGeneration,
           attemptIds: held.map(record => record.proof.attemptId) }, agentToken);
@@ -356,8 +367,9 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           if ([401, 403].includes(response.status)) return 'relink';
         }
       } catch { /* doubt: keep every block */ }
-      if (released.length) journal.release(env, released);
-      if (released.length === held.length) resolution.reset();
+      if (released?.length) journal.release(env, released);
+      if (released?.length === held.length) resolution.reset();
+      else if (released) resolution.hold(recheck);
       else resolution.fail();
     }
 

@@ -289,10 +289,14 @@ En cada ciclo de inventario, después de un heartbeat correcto, el agente
 consulta `POST /api/print-agents/attempts`
 con los intentos bloqueados de ese entorno (como máximo 32 por lectura, 5 s de
 espera). Solo pregunta por entradas del mismo origen y del mismo `agentId` que la
-sesión vigente. Si algo sigue bloqueado o la lectura falla, espera más antes de
-volver a preguntar (10 s duplicando hasta 160 s, con fracción aleatoria); al
-liberar todo vuelve al ritmo normal. Una persona que resuelve en Trazamar puede
-tardar hasta unos 4 minutos en verse reflejada.
+sesión vigente. Si la respuesta es válida y algo sigue bloqueado, vuelve a
+preguntar a los 15 s (en la práctica cada 20 s, un ciclo de 10 s sí y otro no;
+nunca antes de 10 s y como mucho 4 lecturas por minuto frente al límite de 60 de
+la API) (D10). Solo una lectura fallida (sin respuesta, HTTP distinto de 200 o
+respuesta mal formada) espera más (10 s duplicando hasta 160 s, con fracción
+aleatoria); la primera respuesta válida vuelve a los 15 s, y una falla posterior
+empieza de nuevo en 20 s. Al liberar todo vuelve al ritmo normal. Una persona que
+resuelve en Trazamar se ve reflejada en unos 20 s mientras la API responda.
 
 Una entrada se libera (intento marcado como terminado, impresora y serie libres)
 solo si la respuesta es válida y cerrada, corresponde al mismo intento y al mismo

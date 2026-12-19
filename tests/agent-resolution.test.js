@@ -262,3 +262,65 @@ test('a released attempt stays finished: a replayed claim of it is never sent', 
   assert.equal(await resolved.agent.processOne('production', printerId), 'conflict');
   assert.equal(resolved.adapter.sendCount(), 0);
 });
+
+// D10 (T9d): while a record waits for a person, an answered read ("still
+// unresolved") is repeated soon, so a late resolution frees the printer within
+// 20 s; only failed reads (transport, HTTP, malformed reply) back off up to 160 s.
+// Virtual time: `performance.now` is the clock, each `tick` is one cycle.
+async function schedule(t, { replies, step = 10000, until = 600000, release = false }) {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(Math, 'random', () => 0.999); // the longest jitter
+  const open = setup(t);
+  const w = work(printerId);
+  // One inventory report per cycle, each confirmed, so the binding stays fresh.
+  const discover = Array.from({ length: until / step + 2 }, (_, index) => ({ body: { sessionGeneration: 1,
+    sequence: index + 1, devices: [{ nativeId: device.nativeId, printerId, bindingGeneration: 1 }] } }));
+  const run = await open({ prod: { ...w.routes, discover, attempts: replies(w) } });
+  assert.equal(await run.agent.processOne('production', printerId), 'uncertain');
+  const reads = [];
+  let freed;
+  while (now < until) {
+    now += step;
+    await run.agent.tick();
+    // The read ends its cycle (the transport keeps only the last 64 requests).
+    if (run.routes().at(-1) === 'prod:attempts') reads.push(now);
+    if (release && freed === undefined && await run.agent.processOne('production', printerId) === 'empty') freed = now;
+  }
+  assert.equal(run.adapter.sendCount(), 1);
+  return { reads, freed, gaps: reads.slice(1).map((at, index) => at - reads[index]) };
+}
+
+const unresolved = (w, count) => Array.from({ length: count }, () => answer(w, [item(w)]));
+
+// A tick every 10 s (the service timer), and one every 3 s (deferred cycles).
+for (const step of [10000, 3000]) {
+  test(`D10: a resolution 5 min after the doubt frees the printer within 20 s (cycle ${step / 1000} s)`, async t => {
+    const resolvedAt = 300000 + 1;
+    // Pass 1: never resolved, to learn when the agent reads; pass 2 answers
+    // "confirmed" to the first read after the person resolved.
+    const probe = await schedule(t, { step, replies: w => unresolved(w, 200) });
+    const before = probe.reads.filter(at => at < resolvedAt).length;
+    const { freed, gaps } = await schedule(t, { step, release: true, replies: w => [...unresolved(w, before), confirmed(w)] });
+    assert.ok(freed !== undefined && freed - resolvedAt <= 20000, `freed at ${freed}, resolved at ${resolvedAt}`);
+    // Within the API limit (attempts read 60/min per agent): never closer than 10 s.
+    assert.ok(probe.gaps.every(gap => gap >= 10000 && gap <= 20000), JSON.stringify(probe.gaps));
+    assert.ok(gaps.every(gap => gap >= 10000), JSON.stringify(gaps));
+  });
+}
+
+test('D10: failed reads still back off up to 160 s; an answer returns to the short interval', async t => {
+  const failures = w => [{ lost: true }, { status: 503 }, answer(w, [item(w), item(w)])];
+  const { gaps } = await schedule(t, { until: 2500000, replies: w => [
+    ...Array.from({ length: 9 }, (_, index) => failures(w)[index % 3]), ...unresolved(w, 10), { lost: true },
+    ...unresolved(w, 50)] });
+  // Reads 1-9 fail: growing waits (20, 40, 80, 160 s, x1.5) capped at 160 s x1.5.
+  const failed = gaps.slice(0, 9);
+  assert.ok(failed.every((gap, index) => index === 0 || gap >= failed[index - 1]), JSON.stringify(failed));
+  assert.ok(failed.slice(3).every(gap => gap >= 160000 && gap <= 250000), JSON.stringify(failed));
+  // Reads 10-19 are answered: the next read comes 10-20 s later.
+  assert.ok(gaps.slice(9, 19).every(gap => gap >= 10000 && gap <= 20000), JSON.stringify(gaps.slice(9, 19)));
+  // Read 20 fails once: its backoff starts over (20 s x1.5), not at 160 s.
+  assert.ok(gaps[19] >= 20000 && gaps[19] <= 30000, JSON.stringify(gaps.slice(19, 21)));
+  assert.ok(gaps.length >= 30 && gaps.slice(20).every(gap => gap >= 10000 && gap <= 20000), JSON.stringify(gaps.slice(20)));
+});

@@ -16,10 +16,11 @@ function validResolution(value) {
     ['confirmed', 'failed'].includes(value.outcome) && date(value.resolvedAt));
 }
 
-// `held` are the records sent, in request order; returns the attempt IDs to release.
+// `held` are the records sent, in request order; returns the attempt IDs to
+// release, or null when the reply itself is malformed (a failed read, D10).
 function settled(data, held) {
   if (!data || typeof data !== 'object' || Object.keys(data).length !== 1 || !Array.isArray(data.items) ||
-      data.items.length !== held.length) return [];
+      data.items.length !== held.length) return null;
   return held.filter((record, index) => {
     const item = data.items[index];
     if (!item || typeof item !== 'object' || item.attemptId !== record.proof.attemptId || item.found !== true ||
