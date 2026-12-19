@@ -11,12 +11,14 @@ const { tmpdir } = require('node:os');
 const { randomBytes } = require('node:crypto');
 const { simulationStore, loopbackTransport, createAgent, scriptedTransport } = require('../src/agent');
 const { openJournal } = require('../src/agent/journal');
+const { createLog } = require('../src/agent/log');
 const { run, printerId, proof, registration, zplPayload, origin } = require('./fixtures/printing/restart');
 
 function sandbox(t) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-journal-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  return { directory, key: randomBytes(32) };
+  // Recovery differs where the directory cannot be flushed (X2): be explicit.
+  return { directory, key: randomBytes(32), durable: true };
 }
 
 function child(options, scenario, sequence) {
@@ -112,9 +114,10 @@ test('a lost start reply reports definitelyNotSent at once, never uncertain', t 
   assert.equal(first.sends, 0);
 });
 
-// Moved: the proof is void under the new binding generation; drop, no report.
+// Moved (R1-002): BE04 accepts the result with its proof under a new generation.
 for (const [later, routes, state] of [['crashStarting', ['heartbeat', 'discover', 'fail'], 'queued'],
-  ['moved', ['heartbeat', 'discover'], 'conflict'], ['unplugged', ['heartbeat', 'discover', 'fail'], 'queued']]) {
+  ['moved', ['heartbeat', 'discover', 'fail'], 'queued'], ['unplugged', ['heartbeat', 'discover', 'fail'], 'queued'],
+  ['offline', ['heartbeat', 'discover', 'fail'], 'queued']]) {
   test(`a crash after the starting fence recovers as definitelyNotSent (${later})`, t => {
     const options = sandbox(t);
     assert.deepEqual(child(options, 'crashStarting', 1), { sends: 0 });
@@ -167,14 +170,83 @@ test('exit after send before outcome commit never re-enters the simulator', t =>
   assert.equal(next.sends, 0);
 });
 
-test('observing a different generation permanently fences a proof even without a processor cycle', t => {
+// R1-002: BE04 accepts a result with its proof whatever the current binding.
+test('a different generation keeps a receipt and replays it by proof', t => {
   const options = sandbox(t);
   child(options, 'lostAck', 1);
   child(options, 'movedIdle', 2);
-  const next = child(options, 'lostAck', 3);
+  const next = child(options, 'moved', 3);
+  assert.equal(next.result, 'simulated');
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'ack']);
+  assert.equal(next.sends, 0);
+});
+
+// X1 (JD-A-013, R1-001): BE-03 answers printer null with the same generation
+// for an offline or disabled printer. That is not a new owner (AC10).
+for (const scenario of ['offline', 'disabled']) {
+  for (const [first, action, state] of [['lostAck', 'ack', 'simulated'], ['crash', 'uncertain', 'uncertain'],
+    ['preSend', 'fail', 'queued']]) {
+    test(`a printer reported ${scenario} still replays the ${action} receipt`, t => {
+      const options = sandbox(t);
+      child(options, first, 1);
+      const next = child(options, scenario, 2);
+      assert.equal(next.result, state);
+      assert.deepEqual(next.routes, ['heartbeat', 'discover', action]);
+      assert.equal(next.sends, 0);
+    });
+  }
+}
+
+// Only a real change fences a possibly sent attempt.
+for (const [scenario, name] of [['stolen', 'its serial under another printer'],
+  ['swapped', 'another serial on its port'], ['ambiguous', 'its serial twice']]) {
+  test(`a report with ${name} quarantines a pending receipt`, t => {
+    const options = sandbox(t);
+    child(options, 'lostAck', 1);
+    const next = child(options, scenario, 2);
+    assert.equal(next.result, 'quarantined');
+    assert.deepEqual(next.routes, ['heartbeat', 'discover', 'attempts']);
+    assert.equal(next.sends, 0);
+  });
+}
+
+// JD-A-016: a crash after `sending` is possibly sent; a real change fences it.
+test('a sending record under an ambiguous serial is quarantined, never reported', t => {
+  const options = sandbox(t);
+  child(options, 'crash', 1);
+  const next = child(options, 'ambiguous', 2);
   assert.equal(next.result, 'quarantined');
-  // U2: the block asks BE04 once; an unanswered read keeps it.
   assert.deepEqual(next.routes, ['heartbeat', 'discover', 'attempts']);
+});
+
+// X2 (JD-A-015, R1-003): without a durable directory flush a power loss may
+// bring back `starting` after sendRaw ran: after an unclean stop it is doubt.
+test('without a directory flush, starting after an unclean stop is reported uncertain', t => {
+  const options = { ...sandbox(t), durable: false };
+  assert.deepEqual(child(options, 'crashStarting', 1), { sends: 0 });
+  const next = child(options, 'crashStarting', 2);
+  assert.equal(next.result, 'uncertain');
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'uncertain']);
+  assert.equal(next.sends, 0);
+});
+
+for (const [middle, routes, state] of [['idle', ['heartbeat', 'discover', 'fail'], 'queued'],
+  ['idleCrash', ['heartbeat', 'discover', 'uncertain'], 'uncertain']]) {
+  test(`without a directory flush, starting after ${middle === 'idle' ? 'a clean' : 'an unclean'} stop is ${state}`, t => {
+    const options = sandbox(t);
+    child(options, 'crashStarting', 1);
+    child(options, middle, 2);
+    const next = child({ ...options, durable: false }, 'crashStarting', 3);
+    assert.equal(next.result, state);
+    assert.deepEqual(next.routes, routes);
+    assert.equal(next.sends, 0);
+  });
+}
+
+test('without a directory flush, an in-process interruption stays definitelyNotSent', t => {
+  const first = child({ ...sandbox(t), durable: false }, 'lostStart', 1);
+  assert.equal(first.result, 'queued');
+  assert.deepEqual(first.routes, ['heartbeat', 'discover', 'claim', 'start', 'fail']);
 });
 
 test('a single durable store cannot authorize two agents or dispatch without discovery', async t => {
@@ -235,7 +307,7 @@ test('lost claim reuses request ID, recovers once, sends one snapshot', t => {
   assert.equal(next.result, 'simulated');
 });
 
-for (const scenario of ['moved', 'revoked', 'newSession', 'conflict', 'late']) {
+for (const scenario of ['revoked', 'newSession', 'conflict', 'late']) {
   test(`${scenario} cannot clear ambiguity or send again`, t => {
     const options = sandbox(t);
     child(options, 'lostAck', 1);
@@ -348,3 +420,35 @@ test('finished-attempt marks are pruned oldest first beyond 1024', t => {
   assert.equal(journal.finished('production', ids.at(-1)), true);
   journal.close();
 });
+
+// JD-A-016: each ownership field alone. A record of each phase meets a report
+// row that differs in one field; a new generation voids only a reservation.
+const owned = { env: 'production', origin, agentId: registration.agentId, sessionGeneration: 1, printerId,
+  bindingGeneration: 1, serial: 'SIM-001', nativeId: 'sim:1' };
+const row = { printerId, nativeId: 'sim:1', serial: 'SIM-001', status: 'ready', sessionGeneration: 1, bindingGeneration: 1 };
+for (const [name, patch, receipt, claim] of [
+  ['same terms', {}, 'receipt', 'claim'],
+  ['printer null, same generation', { printerId: null }, 'receipt', 'claim'],
+  ['bindingGeneration', { bindingGeneration: 2 }, 'receipt', undefined],
+  ['sessionGeneration', { sessionGeneration: 2 }, 'quarantined', undefined],
+  ['serial', { serial: 'SIM-009' }, 'quarantined', undefined],
+  ['nativeId', { nativeId: 'sim:9' }, 'quarantined', undefined],
+  ['printerId', { printerId: 'eeeeeeee-1234-1234-1234-123456789abc' }, 'quarantined', undefined],
+  ['conflict status', { status: 'conflict' }, 'quarantined', undefined],
+]) {
+  test(`a report row differing in ${name} only: receipt ${receipt}, reservation ${claim ?? 'dropped'}`, t => {
+    const journal = openJournal(sandbox(t));
+    const entries = [];
+    journal.attach(createLog(entry => entries.push(entry)));
+    try {
+      journal.save({ ...owned, id: printerId, proof, outcome: { action: 'ack', fields: {} } }, 'receipt');
+      journal.save({ ...owned, env: 'training', requestId: printerId }, 'claim');
+      journal.quarantine('production', [{ ...row, ...patch }]);
+      journal.quarantine('training', [{ ...row, ...patch }]);
+      assert.equal(journal.pending('production', printerId)?.phase, receipt);
+      assert.equal(journal.pending('training', printerId)?.phase, claim);
+      assert.equal(entries.some(entry => entry.event === 'journal.quarantine' && entry.attemptId === proof.attemptId),
+        receipt === 'quarantined');
+    } finally { journal.close(); }
+  });
+}

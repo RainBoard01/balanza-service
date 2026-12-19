@@ -44,7 +44,7 @@ function setup(t) {
     rmSync(directory, { recursive: true, force: true });
   });
   return async ({ production = printerId, trainee = null, sequence = 1, productionSequence = sequence, generation = 1,
-    prod = {}, train = {}, heartbeat, relink } = {}) => {
+    prod = {}, train = {}, heartbeat, relink, logger } = {}) => {
     store?.close();
     const profiles = {};
     const origins = {};
@@ -75,8 +75,8 @@ function setup(t) {
     profile('production', origin, production, prod);
     const request = scriptedTransport(scripts);
     const adapter = createSimulator({ devices: [device] });
-    store = simulationStore(profiles, { directory, key });
-    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter } });
+    store = simulationStore(profiles, { directory, key, durable: true });
+    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger });
     const states = await agent.tick();
     const routes = () => request.history().map(row => (row.url.startsWith(origin) ? 'prod:' : 'train:') +
       row.url.split('/').pop());
@@ -165,16 +165,24 @@ test('the read follows a successful heartbeat and never replaces it', async t =>
 
 test('a quarantined receipt clears only when BE04 shows the attempt resolved', async t => {
   const open = setup(t);
+  const entries = [];
+  const logger = entry => entries.push(entry);
   const w = work(printerId, { lost: true });
   const first = await open({ prod: w.routes });
   assert.equal(await first.agent.processOne('production', printerId), 'pending');
-  // A new binding generation voids the proof of a sent attempt: quarantine.
-  const moved = await open({ sequence: 2, generation: 2, prod: { attempts: answer(w, [item(w)]) } });
+  // R1-002: under a new generation the receipt is replayed by proof; its rejection fences it.
+  const moved = await open({ sequence: 2, generation: 2, logger, prod: { ack: { status: 409 } } });
   assert.equal(await moved.agent.processOne('production', printerId), 'quarantined');
-  const failed = await open({ sequence: 3, generation: 2, prod: { attempts: answer(w, [item(w, {
+  assert.deepEqual(moved.routes().slice(2), ['prod:ack']);
+  const failed = await open({ sequence: 3, generation: 2, logger, prod: { attempts: answer(w, [item(w, {
     status: 'failed', resolution: { outcome: 'failed', resolvedAt: new Date().toISOString() } })]) } });
   assert.equal(await failed.agent.processOne('production', printerId), 'empty');
   assert.equal(failed.adapter.sendCount(), 0);
+  // A-018.6: both ends of the block are logged with the attempt, nothing secret.
+  const logged = entries.filter(entry => ['attempt.quarantine', 'journal.release'].includes(entry.event));
+  assert.deepEqual(logged.map(({ event, attemptId }) => [event, attemptId]),
+    [['attempt.quarantine', w.attemptId], ['journal.release', w.attemptId]]);
+  assert.ok(!JSON.stringify(entries).includes('c'.repeat(43)));
 });
 
 test('training residue on a shared serial blocks production until the training backend resolves it', async t => {
@@ -190,7 +198,8 @@ test('training residue on a shared serial blocks production until the training b
   const resolved = await open({ sequence: 3, productionSequence: 2, trainee: trainId,
     train: { attempts: confirmed(w) } });
   assert.deepEqual(resolved.reads(), ['train:attempts']);
-  assert.equal(await resolved.agent.processOne('training', trainId), 'blocked');
+  // S2: simulated training runs on this PC too, once the serial is free.
+  assert.equal(await resolved.agent.processOne('training', trainId), 'empty');
   assert.equal(await resolved.agent.processOne('production', printerId), 'empty');
 });
 
@@ -211,4 +220,13 @@ test('a relink to another agent identity never reads or releases the old attempt
   const relinked = await open({ relink: session, prod: { attempts: confirmed(w) } });
   assert.deepEqual(relinked.reads(), []);
   assert.equal(await relinked.agent.processOne('production', printerId), 'uncertain');
+});
+
+// JD-A-016: release() marks the attempt finished (journal.js).
+test('a released attempt stays finished: a replayed claim of it is never sent', async t => {
+  const open = setup(t);
+  const w = await uncertain(open);
+  const resolved = await open({ sequence: 2, prod: { ...w.routes, claim: w.routes.claim[0], attempts: confirmed(w) } });
+  assert.equal(await resolved.agent.processOne('production', printerId), 'conflict');
+  assert.equal(resolved.adapter.sendCount(), 0);
 });

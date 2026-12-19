@@ -8,6 +8,9 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { createAgent, simulationStore, scriptedTransport } = require('../src/agent');
+const { createScheduler } = require('../src/agent/scheduler');
+const { processAttempt } = require('../src/agent/attempt');
+const { openJournal } = require('../src/agent/journal');
 const { createSimulator } = require('../src/printing/simulator');
 const { registration, printerId, zplPayload, origin } = require('./fixtures/printing/restart');
 
@@ -28,7 +31,7 @@ function setup(t) {
     rmSync(directory, { recursive: true, force: true });
   });
   return async ({ production = [printerId], trainees = [trainId], sequence = 1, generations = [],
-    productionSequence = sequence, devices = [first], prod = {}, train = {}, faults = [], start = false } = {}) => {
+    productionSequence = sequence, devices = [first], prod = {}, train = {}, faults = [], start = false, logger } = {}) => {
     store?.close();
     const profiles = {};
     const origins = {};
@@ -38,7 +41,8 @@ function setup(t) {
       const agentToken = (env === 'production' ? 'p' : 't').repeat(43);
       profiles[env] = { origin: url, registration: { ...registration, agentToken } };
       origins[env] = url;
-      const rows = devices.map(({ nativeId }, i) => ({ nativeId, printerId: ids[i] ?? null,
+      // Like BE-03, an offline printer is reported without printer, same generation.
+      const rows = devices.map(({ nativeId, status }, i) => ({ nativeId, printerId: status === 'offline' ? null : ids[i] ?? null,
         bindingGeneration: env === 'production' && generations[i] !== undefined ? generations[i] : ids[i] ? 1 : 0 }));
       scripts[url] = {
         agentToken,
@@ -51,8 +55,8 @@ function setup(t) {
     profile('production', origin, production, prod);
     const request = scriptedTransport(scripts);
     const adapter = createSimulator({ devices, faults });
-    store = simulationStore(profiles, { directory, key });
-    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter } });
+    store = simulationStore(profiles, { directory, key, durable: true });
+    const agent = createAgent({ store, request, origins, discovery: { mode: 'simulator', adapter }, logger });
     if (start) await agent.start();
     else await agent.tick();
     return { agent, adapter, routes: () => jobRoutes(request.history()),
@@ -74,40 +78,42 @@ function work(id, status = 'simulated', { lease: duration = 30000, renew = durat
     fail: { body: { ...job, status: 'queued' } } };
 }
 
-// R1-001/R4-1: production ownership must be remembered even when the report
-// cannot bind it (ambiguous serial, or a positive generation without printer).
-for (const [name, before] of [
-  ['positive generation without printer', { devices: [first, second], production: [null, secondId], generations: [2] }],
-  ['ambiguous serial', { devices: [first, { ...first, nativeId: 'sim:3' }, second],
-    production: [printerId, null, secondId] }],
-]) test(name + ': a later unbound report of that serial does not admit training', async t => {
-  const open = setup(t);
-  await open({ ...before, trainees: null });
-  const moved = await open({ devices: [{ ...first, nativeId: 'sim:4' }, second], production: [null, secondId],
-    trainees: [trainId, null], train: work(trainId), productionSequence: 2 });
-  assert.equal(await moved.agent.processOne('training', trainId), 'blocked');
-  assert.deepEqual(moved.routes(), []);
-  assert.equal(moved.adapter.sendCount(), 0);
+// S2 (A-017): simulated training never touches a physical adapter, so it runs
+// on a PC with production too, also on a serial production reports unbound.
+for (const [name, options] of [
+  ['a shared serial', {}],
+  ['a positive generation without printer', { devices: [first, second], production: [null, secondId], generations: [2] }],
+]) test(`simulated training runs on a PC with production: ${name}`, async t => {
+  const { agent, routes, adapter } = await setup(t)({ ...options, train: work(trainId) });
+  assert.equal(await agent.processOne('training', trainId), 'simulated');
+  assert.deepEqual(routes(), ['train:claim', 'train:start', 'train:renew', 'train:ack']);
+  assert.equal(adapter.sendCount(), 1);
 });
 
-// C4 (JD-A-010, JD-B-004): BE-03 answers printer null + generation 0 only for a
-// serial it cannot bind (duplicate or conflicting): it is production-owned too.
-test('a serial production reports unbound with generation 0 never admits training', async t => {
-  const open = setup(t);
-  await open({ devices: [first, second], production: [null, secondId], trainees: null });
-  const moved = await open({ devices: [{ ...first, nativeId: 'sim:4' }, second], production: [null, secondId],
-    trainees: [trainId, null], train: work(trainId), productionSequence: 2 });
-  assert.equal(await moved.agent.processOne('training', trainId), 'blocked');
-  assert.deepEqual(moved.routes(), []);
-  assert.equal(moved.adapter.sendCount(), 0);
+test('D20: a poll gives a shared serial to production first, then to training', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train: work(trainId) });
+  assert.deepEqual(await agent.poll(), ['simulated', 'simulated']);
+  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack',
+    'train:claim', 'train:start', 'train:renew', 'train:ack']);
+  assert.equal(adapter.sendCount(), 2);
 });
 
-test('a conflicting serial reported with generation 0 alongside production printers never admits training', async t => {
-  const { agent, routes, adapter } = await setup(t)({ devices: [first, second], production: [printerId, null],
-    trainees: [null, trainId], train: work(trainId) });
-  assert.equal(await agent.processOne('training', trainId), 'blocked');
-  assert.deepEqual(routes(), []);
-  assert.equal(adapter.sendCount(), 0);
+// Physical training (none exists yet: T8) only with TRAINING_PHYSICAL_ENABLED
+// and only where production is not configured and never registered.
+for (const [name, options, expected] of [
+  ['no production, enabled', { enabled: true }, 'started'],
+  ['no production, disabled', {}, 'blocked'],
+  ['production configured', { enabled: true, configured: true }, 'blocked'],
+  ['production registered before', { enabled: true, registered: true }, 'blocked'],
+  ['simulated with production', { simulated: true, configured: true, registered: true }, 'started'],
+]) test(`physical training: ${name} -> ${expected}`, async () => {
+  const inventories = new Map([['training', { bindings: () => new Map([[trainId, { serial: 'SIM-001' }]]) }]]);
+  if (options.configured) inventories.set('production', { bindings: () => new Map() });
+  const journal = { pending: () => undefined, reserved: () => false, hasProduction: () => !!options.registered };
+  const processors = new Map([['training', (id, canStart) => (canStart() ? 'started' : 'blocked')]]);
+  const scheduler = createScheduler({ journal, inventories, processors, stopping: () => false,
+    physicalTraining: !options.simulated, trainingPhysicalEnabled: !!options.enabled });
+  assert.equal(await scheduler.processOne('training', trainId), expected);
 });
 
 // R3-003/R4-3: the lease may lapse while the sending fence is published. C3:
@@ -178,13 +184,69 @@ test('without a server Date the agent never vetoes on its wall clock', async t =
   assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
 });
 
-// C3: a lease with less than the safety margin left (Date resolution + drift) is lapsed.
-test('a renew lease within the 2 s safety margin vetoes the send', async t => {
-  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId, 'simulated', { renew: 5000 }) });
-  publication(t, routes, 'prod:renew', { 2: stall(t, 4500) });
+// C3: a lease with less than the safety margin left (Date resolution + drift)
+// is lapsed. The renew Date is a whole second: the 2 s margin is exact.
+for (const [ms, expected, sends] of [[1500, 'simulated', 1], [2500, 'queued', 0]]) {
+  test(`a renew lease 4 s after its Date, ${ms} ms later: ${expected} (2 s margin)`, async t => {
+    const prod = work(printerId);
+    const at = Date.UTC(2030, 0, 1);
+    const renew = { body: { ...prod.renew.body, leaseUntil: new Date(at + 4000).toISOString() }, date: new Date(at).toUTCString() };
+    const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, renew } });
+    publication(t, routes, 'prod:renew', { 2: stall(t, ms) });
+    assert.equal(await agent.processOne('production', printerId), expected);
+    assert.equal(adapter.sendCount(), sends);
+  });
+}
+
+// A-020: a reply without Date keeps the earlier, tighter bound.
+for (const [name, options] of [['the start lease', { lease: 5000, renew: 60000 }], ['the job expiry', { expires: 5000 }]]) {
+  test(`a renew without Date keeps ${name} as the deadline`, async t => {
+    const prod = work(printerId, 'simulated', options);
+    const { agent, routes, adapter } = await setup(t)({ prod: { ...prod, renew: { ...prod.renew, date: null } } });
+    publication(t, routes, 'prod:renew', { 2: stall(t, 10000) });
+    assert.equal(await agent.processOne('production', printerId), 'queued');
+    assert.equal(adapter.sendCount(), 0);
+    assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+  });
+}
+
+// JD-A-016: the deadline counts from when the request left (attempt.js deadline()).
+test('a deadline is anchored when the renew left, not when its reply arrived', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId, 'simulated', { renew: 8000 }) });
+  const now = performance.now.bind(performance);
+  let skew = 0;
+  t.mock.method(performance, 'now', () => now() + skew);
+  // After start: credential restore, then the removal inside the renew request
+  // (4 s in flight), restore, and the sending fence (3.5 s more).
+  publication(t, routes, 'prod:start', { 2: write => { skew = 4000; return write(); },
+    4: write => { const result = write(); skew = 7500; return result; } });
   assert.equal(await agent.processOne('production', printerId), 'queued');
   assert.equal(adapter.sendCount(), 0);
-  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+});
+
+// A-020: a proxy clock ahead vetoes every send locally; after two vetoes in a
+// row new claims back off and say so, instead of burning each job's starts.
+for (const [name, aheads, expected] of [
+  ['two vetoes in a row', [true, true, true], ['queued', 'queued', 'clockSkew']],
+  ['a send in between', [true, false, true], ['queued', 'simulated', 'queued']],
+]) test(`a proxy clock 29 s ahead: ${name}`, async t => {
+  const entries = [];
+  const date = new Date(Date.now() + 29000).toUTCString();
+  const prod = { claim: [] };
+  for (const ahead of aheads) {
+    const job = work(printerId);
+    const dated = reply => (ahead ? { ...reply, date } : reply);
+    prod.claim.push(dated(job.claim));
+    for (const route of ['start', 'renew', 'ack', 'fail']) prod[`${job.claim.body.id}/${route}`] = dated(job[route]);
+  }
+  const { agent, adapter } = await setup(t)({ logger: entry => entries.push(entry), trainees: null, prod });
+  const results = [];
+  for (const _ of expected) results.push(await agent.processOne('production', printerId));
+  assert.deepEqual(results, expected);
+  assert.equal(adapter.sendCount(), aheads.filter(ahead => !ahead).length);
+  const vetoes = entries.filter(entry => entry.event === 'attempt.veto').map(entry => entry.reason);
+  assert.deepEqual(vetoes, expected.filter(result => result === 'queued').map(() => 'deadline'));
+  assert.equal(entries.some(entry => entry.event === 'attempt.backoff'), expected.includes('clockSkew'));
 });
 
 // C5 (JD-A-004, JD-B-005): the veto is the earlier of the renew lease and the job expiry.
@@ -248,6 +310,15 @@ test('ownership lost at the starting fence never calls start', async t => {
   assert.equal(adapter.sendCount(), 0);
 });
 
+// JD-A-016: the ownership recheck alone, with time left on the lease.
+test('ownership lost at the sending fence vetoes with 2 minutes left on the lease', async t => {
+  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId, 'simulated', { lease: 120000 }) });
+  publication(t, routes, 'prod:renew', { 2: stall(t, 40000) });
+  assert.equal(await agent.processOne('production', printerId), 'queued');
+  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:fail']);
+  assert.equal(adapter.sendCount(), 0);
+});
+
 test('ownership lost while the sending fence is published never sends', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId) });
   publication(t, routes, 'prod:renew', { 2: stall(t) });
@@ -301,23 +372,69 @@ test('poll replays a durable receipt for a printer missing from the inventory', 
   assert.equal(initial.adapter.sendCount() + gone.adapter.sendCount(), 1);
 });
 
-test('shared serial: training-first concurrent calls cannot bypass production or duplicate a claim', async t => {
+test('shared serial: concurrent calls never run two attempts or duplicate a claim', async t => {
   const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train: work(trainId) });
   assert.deepEqual(await Promise.all([agent.processOne('training', trainId), agent.processOne('production', printerId),
-    agent.processOne('production', printerId)]), ['blocked', 'simulated', 'blocked']);
-  assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
+    agent.processOne('production', printerId)]), ['simulated', 'blocked', 'blocked']);
+  assert.deepEqual(routes(), ['train:claim', 'train:start', 'train:renew', 'train:ack']);
   assert.equal(adapter.sendCount(), 1);
 });
 
-for (const [name, prod, expected] of [
-  ['204', {}, ['prod:claim']], ['lost claim', { claim: { lost: true } }, ['prod:claim']],
-  ['offline', { heartbeat: { lost: true } }, []], ['unknown ownership', { discover: { lost: true } }, []],
-]) test(name + ' is not clearance for training', async t => {
-  const { agent, routes, adapter } = await setup(t)({ prod, train: work(trainId) });
-  await agent.poll();
-  assert.equal(await agent.processOne('training', trainId), 'blocked');
-  assert.deepEqual(routes(), expected);
-  assert.equal(adapter.sendCount(), 0);
+// X1: BE-03 reports an offline printer without printer, same generation.
+test('poll replays a durable receipt for a printer reported offline', async t => {
+  const open = setup(t);
+  const prod = work(printerId);
+  const initial = await open({ prod: { ...prod, ack: { lost: true } } });
+  assert.equal(await initial.agent.processOne('production', printerId), 'pending');
+  const offline = await open({ devices: [{ ...first, status: 'offline' }], prod, sequence: 2 });
+  await offline.agent.poll();
+  assert.deepEqual(offline.routes(), ['prod:ack']);
+  assert.equal(initial.adapter.sendCount() + offline.adapter.sendCount(), 1);
+});
+
+// JD-A-016: started() includes `starting`, so poll reconciles it without the printer.
+test('poll reports a starting record whose printer left the inventory as not sent', async t => {
+  const open = setup(t);
+  const prod = work(printerId);
+  const initial = await open({ prod });
+  // After claim: credential restore, `starting`, then the removal before start fails.
+  publication(t, initial.routes, 'prod:claim', { 3: () => { throw Error('No se pudo publicar.'); } });
+  assert.equal(await initial.agent.processOne('production', printerId), 'pending');
+  t.mock.restoreAll();
+  const gone = await open({ devices: [], prod, sequence: 2 });
+  await gone.agent.poll();
+  assert.deepEqual(gone.routes(), ['prod:fail']);
+  assert.equal(initial.adapter.sendCount() + gone.adapter.sendCount(), 0);
+});
+
+// JD-A-016: a recorded attempt is reconciled only under its owner (attempt.js).
+for (const [name, session, patch, expected] of [
+  ['another session', 2, null, 'quarantined'],
+  ['another serial on the printer', 1, { serial: 'SIM-009' }, 'quarantined'],
+  ['another port for the printer', 1, { nativeId: 'sim:9' }, 'quarantined'],
+  ['a new binding generation only', 1, { bindingGeneration: 2 }, 'simulated'],
+]) test(`a recorded receipt under ${name}: ${expected}`, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'scheduler-'));
+  const journal = openJournal({ directory, key: randomBytes(32), durable: true });
+  t.after(() => {
+    journal.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const job = work(printerId);
+  const { id, attemptId, claimToken, createdAt, expiresAt } = job.claim.body;
+  const owner = { env: 'production', origin, agentId: registration.agentId, sessionGeneration: 1, printerId,
+    bindingGeneration: 1, serial: 'SIM-001', nativeId: 'sim:1' };
+  journal.save({ ...owner, id, copies: 1, createdAt, expiresAt, proof: { attemptId, claimToken, bindingGeneration: 1 },
+    outcome: { action: 'ack', fields: { result: 'simulated' } } }, 'receipt');
+  const current = new Map(patch ? [[printerId, { ...owner, sequence: 1, ...patch }]] : []);
+  const posts = [];
+  const result = await processAttempt({ env: 'production', origin, printerId, journal,
+    registration: { ...registration, sessionGeneration: session }, bindings: () => current,
+    adapter: createSimulator({ devices: [first] }), uuid: value => /^[a-f\d-]{36}$/.test(value),
+    json: response => response.json(), canStart: () => true,
+    post: async route => { posts.push(route); return Response.json(job.ack.body); } });
+  assert.equal(result, expected);
+  assert.deepEqual(posts, expected === 'quarantined' ? [] : [`${id}/ack`]);
 });
 
 test('restarts cannot hide an uncertain serial by changing printer UUID or omitting production', async t => {
@@ -364,7 +481,7 @@ test('training already sent: restart reconciles its exact receipt before product
   assert.deepEqual(next.routes(), ['train:ack']);
   assert.equal(next.adapter.sendCount(), 0);
   await next.agent.poll();
-  assert.equal(next.routes().at(-1), 'prod:ack');
+  assert.deepEqual(next.routes().slice(1, 5), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
   assert.equal(next.adapter.sendCount(), 1);
 });
 
@@ -380,19 +497,15 @@ test('a peer rejection cannot be undone by the last concurrent response', async 
   assert.deepEqual(restarted.routes(), []);
 });
 
-test('production media error and subsequent withdrawal do not turn a shared device into a dedicated one', async t => {
+test('a production media error does not defer replaying a receipt (AC10)', async t => {
   const open = setup(t);
   const prod = work(printerId);
   const initial = await open({ prod: { ...prod, ack: { lost: true } } });
   await initial.agent.poll();
   assert.equal(initial.adapter.sendCount(), 1);
-  // The receipt is replayed despite the media error (AC10).
   const media = await open({ devices: [{ ...first, status: 'error' }], prod, sequence: 2 });
   await media.agent.poll();
   assert.deepEqual(media.routes(), ['prod:ack']);
-  const changed = await open({ devices: [first, second], sequence: 3, production: [null, secondId] });
-  assert.equal(await changed.agent.processOne('training', trainId), 'blocked');
-  assert.deepEqual(changed.routes(), []);
 });
 
 test('stop drains a started training job without admitting another claim', async t => {
@@ -413,10 +526,10 @@ test('stop drains a started training job without admitting another claim', async
 
 test('start selects production even with training listed first, stop prevents more work', async t => {
   const { agent, routes } = await setup(t)({ start: true });
-  try { assert.deepEqual(routes(), ['prod:claim']); } finally { assert.equal(await agent.stop(), true); }
+  try { assert.deepEqual(routes(), ['prod:claim', 'train:claim']); } finally { assert.equal(await agent.stop(), true); }
   await agent.poll();
   assert.equal(await agent.processOne('production', printerId), 'blocked');
-  assert.deepEqual(routes(), ['prod:claim']);
+  assert.deepEqual(routes(), ['prod:claim', 'train:claim']);
 });
 
 // JD-A-007: D20 rechecks inside the attempt and the stopping check in canStart.
@@ -483,6 +596,25 @@ test('a tick requested during an attempt runs right after it', async t => {
   assert.equal(await agent.processOne('production', printerId), 'simulated');
   assert.deepEqual(await ticking, { production: 'online' });
   assert.deepEqual(calls().slice(-6), ['claim', 'start', 'renew', 'ack', 'heartbeat', 'discover']);
+});
+
+// JD-A-016: a cycle deferred by an attempt never runs once stop() was called.
+test('a tick deferred by an attempt resolves blocked after stop', async t => {
+  const { agent, calls } = await setup(t)({ prod: work(printerId), trainees: null });
+  const json = Response.json;
+  let ticking;
+  let stopped;
+  t.mock.method(Response, 'json', (body, init) => {
+    if (!ticking && body.attemptId && !body.claimToken) {
+      ticking = agent.tick();
+      stopped = agent.stop();
+    }
+    return json(body, init);
+  });
+  assert.equal(await agent.processOne('production', printerId), 'simulated');
+  assert.deepEqual(await ticking, { production: 'blocked' });
+  assert.equal(await stopped, true);
+  assert.deepEqual(calls().slice(-4), ['claim', 'start', 'renew', 'ack']);
 });
 
 // Virtual setTimeout/setInterval driven by `advance` (Node 18's MockTimers
@@ -567,4 +699,68 @@ test('a training reservation in claim phase does not block production on its ser
   const next = await open({ prod: work(printerId), train, sequence: 2, productionSequence: 1 });
   assert.equal(await next.agent.processOne('production', printerId), 'simulated');
   assert.equal(initial.adapter.sendCount() + next.adapter.sendCount(), 1);
+});
+
+// X5 (JD-A-019, R1-006): two printers with staggered 20 s attempts. A deferred
+// cycle admits no new attempt, so a heartbeat waits for one attempt at most.
+test('two printers with overlapping 20 s attempts keep heartbeat gaps within 25 s', async t => {
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  const prod = { discover: Array.from({ length: 40 }, (_, i) => ({ body: { sessionGeneration: 1, sequence: i + 1,
+    devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }, { nativeId: 'sim:2', printerId: secondId, bindingGeneration: 1 }] } })) };
+  for (const [id, lead] of [[printerId, []], [secondId, [{ status: 204 }]]]) {
+    const jobs = Array.from({ length: 6 }, () => work(id));
+    prod[`claim:${id}`] = [...lead, ...jobs.map(job => ({ ...job.claim, delay: 20000 }))];
+    for (const job of jobs) for (const route of ['start', 'renew', 'ack']) prod[`${job.claim.body.id}/${route}`] = job[route];
+  }
+  const { agent, adapter } = await setup(t)({ devices: [first, second], production: [printerId, secondId], trainees: null, prod });
+  const clock = virtualTimers(t, flush);
+  const beats = [0];
+  const json = Response.json;
+  t.mock.method(Response, 'json', (body, init) => {
+    if (body.lastHeartbeatAt) beats.push(clock.now());
+    return json(body, init);
+  });
+  agent.start();
+  await flush();
+  await clock.advance(120000);
+  // Up to the end of the window: a heartbeat that never comes is a gap too.
+  const gaps = [...beats.slice(1), clock.now()].map((at, i) => at - beats[i]);
+  const stopped = agent.stop();
+  await clock.advance(30000);
+  await stopped;
+  t.diagnostic(`heartbeat gaps ${gaps}`);
+  assert.ok(Math.max(...gaps) <= 25000, `heartbeat gaps ${gaps}`);
+  assert.ok(adapter.sendCount() >= 4, `sends ${adapter.sendCount()}`);
+});
+
+// A-018.6: structured events, never a payload, token or credential.
+test('attempt logs name each outcome and never carry a payload, token or credential', async t => {
+  const entries = [];
+  const prod = work(printerId);
+  const { agent } = await setup(t)({ logger: entry => entries.push(entry), trainees: null,
+    prod: { ...prod, claim: [prod.claim, { status: 401 }] } });
+  assert.equal(await agent.processOne('production', printerId), 'simulated');
+  assert.equal(await agent.processOne('production', printerId), 'conflict');
+  const failing = await setup(t)({ logger: entry => entries.push(entry), trainees: null, prod: work(printerId) });
+  publication(t, failing.routes, 'prod:claim', { 2: () => { throw Object.assign(Error('x'), { code: 'EIO' }); } });
+  assert.equal(await failing.agent.processOne('production', printerId), 'pending');
+  const events = entries.map(entry => entry.event);
+  for (const event of ['attempt.claim', 'attempt.start', 'attempt.send', 'attempt.receipt', 'attempt.drop', 'journal.error']) {
+    assert.ok(events.includes(event), `${event} in ${events}`);
+  }
+  assert.deepEqual(entries.find(entry => entry.event === 'journal.error'), { level: 'error', event: 'journal.error', code: 'EIO' });
+  assert.equal(entries.find(entry => entry.event === 'attempt.send').outcome, 'accepted');
+  const text = JSON.stringify(entries);
+  for (const secret of [zplPayload, prod.claim.body.claimToken, 'p'.repeat(43), registration.agentToken]) {
+    assert.ok(!text.includes(secret), 'a log line carries a secret');
+  }
+});
+
+test('the logger receives only named scalar fields, never a token-sized or free-text value', () => {
+  const entries = [];
+  const log = require('../src/agent/log').createLog(entry => entries.push(entry));
+  log('info', 'attempt.claim', { env: 'production', status: 'p'.repeat(43), reason: 'with space', zplPayload,
+    claimToken: 'abc', count: 2, http: 204, jobId: printerId });
+  assert.deepEqual(entries, [{ level: 'info', event: 'attempt.claim', env: 'production', count: 2, http: 204, jobId: printerId }]);
+  require('../src/agent/log').createLog(() => { throw Error('sink down'); })('info', 'x');
 });

@@ -32,16 +32,16 @@ function resolveBindings(report, response, uuid) {
     Object.keys(response).length === 3 && Array.isArray(response.devices) && response.devices.length === devices.length);
   const pending = new Map(devices.map(device => [device.nativeId, device]));
   const printers = new Set();
-  const owners = new Map();
   const bindings = new Map();
-  // Every reported row, bound or not: what the journal can compare an absent owner against.
+  // Every reported row, bound or not: what the journal compares its records against.
   const observed = [];
   for (const row of response.devices) {
     const { nativeId, printerId, bindingGeneration } = row;
     const device = pending.get(nativeId);
     check(device && Object.keys(row).length === 3 && Number.isSafeInteger(bindingGeneration) && bindingGeneration >= 0);
     pending.delete(nativeId);
-    observed.push({ nativeId, serial: device.serial, printerId: typeof printerId === 'string' ? printerId.toLowerCase() : null });
+    observed.push({ nativeId, serial: device.serial, status: device.status, sessionGeneration, bindingGeneration,
+      printerId: typeof printerId === 'string' ? printerId.toLowerCase() : null });
     if (printerId === null) continue;
     check(uuid(printerId) && bindingGeneration > 0);
     const id = printerId.toLowerCase();
@@ -49,11 +49,9 @@ function resolveBindings(report, response, uuid) {
     printers.add(id);
     const { serial, status } = device;
     if (status === 'conflict' || !serial || devices.some(other => other !== device && other.serial === serial)) continue;
-    const owner = { nativeId, serial, sessionGeneration, bindingGeneration, sequence };
-    owners.set(id, owner);
-    if (status === 'ready') bindings.set(id, owner);
+    if (status === 'ready') bindings.set(id, { nativeId, serial, sessionGeneration, bindingGeneration, sequence });
   }
-  return { owners, bindings, observed };
+  return { bindings, observed };
 }
 
 function createDiscovery(config, { post, json, uuid, backoff }) {

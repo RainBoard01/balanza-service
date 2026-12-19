@@ -38,10 +38,10 @@ function markFinished(state, key) {
   for (const old of keys.slice(0, Math.max(0, keys.length - retained))) delete state.finished[old];
 }
 
-function flushDirectory(dir) {
+function flushDirectory(dir, durable) {
   // Node cannot open a directory fd on Windows. Flush the file before the
-  // same-volume rename there too; this simulation targets process crashes.
-  if (process.platform === 'win32') return;
+  // same-volume rename there too; recovery is conservative instead (X2).
+  if (!durable) return;
   const fd = fs.openSync(dir, 'r');
   try { persist(() => fs.fsyncSync(fd)); } finally { fs.closeSync(fd); }
 }
@@ -110,7 +110,10 @@ function acquire(dir, key) {
 // Only synthetic profiles in a private, caller-owned temporary directory.
 // One authenticated snapshot covers identity, sequence fences and all proofs:
 // neither a token nor a single attempt can be transplanted independently.
-function openJournal({ directory, key }) {
+// X2 (JD-A-015): without a directory flush (Windows) a power loss can bring back
+// an older snapshot, e.g. `starting` although `sending` and sendRaw followed.
+// After a stop without the clean mark, such a `starting` is possibly sent.
+function openJournal({ directory, key, durable = process.platform !== 'win32' }) {
   const dir = fs.realpathSync(directory);
   const stat = fs.lstatSync(directory);
   if (dirname(dir) !== fs.realpathSync(tmpdir()) || !stat.isDirectory() ||
@@ -123,6 +126,8 @@ function openJournal({ directory, key }) {
   let state;
   let attached = false;
   let closed = false;
+  let log = () => {};
+  let recovered = [];
 
   function close() {
     if (!closed) {
@@ -145,15 +150,16 @@ function openJournal({ directory, key }) {
       const data = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
       const pending = temporary(dir, Buffer.concat([iv, cipher.getAuthTag(), data]));
       persist(() => fs.renameSync(pending, path));
-      flushDirectory(dir);
+      flushDirectory(dir, durable);
     } catch (error) {
+      log('error', 'journal.error', { code: error?.code ?? 'unknown' });
       close(); // Never continue with a mutation that might not be on disk.
       throw error;
     }
   }
 
   try {
-    flushDirectory(dir);
+    flushDirectory(dir, durable);
     if (!owner.first) {
       const file = fs.lstatSync(path);
       if (!file.isFile() || file.nlink !== 1 || file.size <= 28) throw Error('Diario inválido.');
@@ -162,8 +168,16 @@ function openJournal({ directory, key }) {
       decipher.setAAD(aad);
       decipher.setAuthTag(sealed.slice(12, 28));
       state = JSON.parse(Buffer.concat([decipher.update(sealed.slice(28)), decipher.final()]).toString());
+      if (!durable && state.clean !== true) {
+        recovered = Object.values(state.attempts).filter(record => record.phase === 'starting');
+        for (const record of recovered) record.phase = 'sending';
+      }
+      if (state.clean !== false || recovered.length) {
+        state.clean = false;
+        commit();
+      }
     } else {
-      state = { installationId: randomUUID(), profiles: {}, counters: {}, attempts: {}, finished: {} };
+      state = { installationId: randomUUID(), profiles: {}, counters: {}, attempts: {}, finished: {}, clean: false };
       commit();
     }
   } catch {
@@ -171,28 +185,45 @@ function openJournal({ directory, key }) {
     throw Error('Diario no disponible.');
   }
 
+  // What the report says about a record's owner. A printer absent from the
+  // report, or reported without printer under the same serial, nativeId and
+  // generation (BE-03 answers so for an offline, disabled or unapproved
+  // printer), is not a new owner: BE04 records results without it (AC10).
+  // R1-002: BE04 accepts a result with its proof under any binding, so a new
+  // generation alone voids only an unsent reservation.
+  function change(record, observed) {
+    const rows = observed.filter(row => row.printerId === record.printerId ||
+      row.serial === record.serial || row.nativeId === record.nativeId);
+    if (rows.length > 1) return 'ambiguous';
+    const [row] = rows;
+    if (!row) return null;
+    if (row.status === 'conflict' || row.serial !== record.serial || row.nativeId !== record.nativeId ||
+      ![null, record.printerId].includes(row.printerId)) return 'device';
+    if (row.sessionGeneration !== record.sessionGeneration) return 'session';
+    return row.bindingGeneration !== record.bindingGeneration && record.phase === 'claim' ? 'generation' : null;
+  }
+
   // Fence only an attempt that may have sent bytes (`sending`, or a receipt
-  // other than the proven non-send) whose owner changed or cannot be verified:
-  // its session is gone (no `bindings`), or the report shows its printer, serial
-  // or nativeId under other terms. A printer absent from the report is not a new
-  // owner: BE04 records results without it (AC10). Unsent attempts are never
-  // fenced: a reservation is dropped on any change (claim) or when its session
-  // is gone; otherwise processAttempt reports it as not sent.
-  function quarantine(env, bindings, observed = []) {
+  // other than the proven non-send) whose session is gone (no `observed`) or
+  // whose owner changed. Unsent attempts are never fenced: a reservation is
+  // dropped on any change (claim) or when its session is gone; otherwise
+  // processAttempt reports it as not sent.
+  function quarantine(env, observed) {
     check();
     let changed = false;
     for (const [key, record] of Object.entries(state.attempts)) {
       if (record.env !== env || ['quarantined', 'uncertain'].includes(record.phase)) continue;
-      const current = bindings?.get(record.printerId);
-      if (current && ['bindingGeneration', 'sessionGeneration', 'nativeId', 'serial'].every(
-        field => current[field] === record[field])) continue;
-      if (bindings && !current && !observed.some(row => row.printerId === record.printerId ||
-        row.serial === record.serial || row.nativeId === record.nativeId)) continue;
-      if (unsent(record) && bindings && record.phase !== 'claim') continue;
+      const reason = observed ? change(record, observed) : 'session';
+      if (!reason || (unsent(record) && observed && record.phase !== 'claim')) continue;
+      const fields = { env, printerId: record.printerId, attemptId: record.proof?.attemptId, phase: record.phase, reason };
       if (unsent(record)) {
         if (record.proof) markFinished(state, `${env}:${record.proof.attemptId}`);
         delete state.attempts[key];
-      } else record.phase = 'quarantined';
+        log('info', 'journal.drop', fields);
+      } else {
+        record.phase = 'quarantined';
+        log('warn', 'journal.quarantine', fields);
+      }
       changed = true;
     }
     if (changed) commit();
@@ -223,10 +254,22 @@ function openJournal({ directory, key }) {
   return {
     close, check, quarantine, write,
     installationId: state.installationId,
-    attach() {
+    attach(logger) {
       check();
       if (attached) throw Error('El diario ya tiene propietario.');
       attached = true;
+      if (logger) log = logger;
+      for (const record of recovered) {
+        log('warn', 'journal.recover', { env: record.env, printerId: record.printerId,
+          attemptId: record.proof?.attemptId, phase: 'sending', reason: 'unclean' });
+      }
+    },
+    // Written by a stop that drained every attempt; cleared before more work.
+    mark(clean) {
+      check();
+      if (state.clean === clean) return;
+      state.clean = clean;
+      commit();
     },
     initialize(profile) {
       const { env, registration } = profile;
@@ -286,6 +329,7 @@ function openJournal({ directory, key }) {
             !attemptIds.includes(record.proof?.attemptId)) continue;
         markFinished(state, `${env}:${record.proof.attemptId}`);
         delete state.attempts[key];
+        log('info', 'journal.release', { env, printerId: record.printerId, attemptId: record.proof.attemptId });
         changed = true;
       }
       if (changed) commit();

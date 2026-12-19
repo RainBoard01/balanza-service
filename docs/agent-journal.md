@@ -22,7 +22,9 @@ completo al terminar las pruebas, incluidas generaciones y escrituras interrumpi
 
 Se escribe un temporal exclusivo, se sincroniza el archivo, se renombra en el
 mismo directorio y se sincroniza el directorio en POSIX. Windows no expone fsync
-de directorios en Node; el alcance es caída del proceso, no pérdida de energía.
+de directorios en Node: allí un corte de energía puede devolver un snapshot
+anterior (por ejemplo `starting` aunque después se publicó `sending` y se llamó
+al simulador). Ver «Durabilidad y parada no limpia».
 En Windows un antivirus, el indexador o una copia de seguridad pueden tener el
 archivo abierto un instante: un `EPERM`, `EBUSY` o `EACCES` al sincronizar o al
 renombrar se reintenta hasta 4 veces (10, 20, 40 y 80 ms, como máximo 150 ms con
@@ -66,6 +68,25 @@ Notas de Windows que quedan para T8 (el diario es solo de simulación):
   usa el perfil protegido de Windows, no este diario.
 - Windows no permite sincronizar el directorio desde Node: el renombrado no
   sobrevive con certeza a un corte de energía, solo a una caída del proceso.
+  La recuperación es conservadora (ver abajo).
+
+## Durabilidad y parada no limpia (X2)
+
+`stop()` escribe una marca de parada limpia en el diario solo si todos los
+intentos terminaron (drenaje completo); `start()` la borra antes de admitir
+trabajo, y cada apertura del diario también. Donde el directorio no se puede
+sincronizar (Windows, o `durable: false` en las pruebas), si la última parada no
+dejó la marca (caída, corte de energía, drenaje vencido, diario cerrado por un
+error de escritura), cada registro en `starting` se trata como posiblemente
+enviado: pasa a `sending` al abrir, se registra `journal.recover` y se informa
+`uncertain` (una persona lo resuelve por la regla de resolución). Tras una
+parada limpia, o en POSIX con fsync de archivo y directorio, `starting` sigue
+informándose como `fail`/`definitelyNotSent`. Las interrupciones dentro del
+mismo proceso (el agente sabe que no envió: respuesta perdida, 503, 409 al
+renovar, veto por tiempo o titularidad) se informan `definitelyNotSent` en
+cualquier plataforma, en el momento. El alcance sigue siendo el de un diario de
+simulación: no protege contra la restauración de un backup ni contra un disco
+que mienta sobre fsync.
 
 El origen queda reservado a su perfil: cambiarlo de entorno no reinicia la
 secuencia ni permite eludir la revocación. Antes de cada solicitud de intento
@@ -74,6 +95,22 @@ la escritura posterior. Si el proceso cae con esa barrera activa, se exige un
 nuevo vínculo. Un error de papel con la misma titularidad solo aplaza el recibo
 hasta recuperar disponibilidad. Serie ambigua, conflicto o cambio de titularidad
 mantienen la cuarentena.
+
+## Titularidad en el inventario (X1, R1-002)
+
+Cada ciclo compara los registros con todas las filas del reporte. No es cambio
+de titular, y el registro se conserva y se reenvía su recibo (`ack`, `fail` o
+`uncertain`, AC10): una impresora ausente del reporte, o reportada sin impresora
+(`printerId: null`) con la misma serie, el mismo `nativeId` y la misma
+generación, que es lo que BE-03 responde para una impresora `offline`,
+deshabilitada o no aprobada. Una generación nueva tampoco invalida un resultado:
+BE04 acepta `ack`, `fail` y `uncertain` con la prueba del intento sin importar
+el binding vigente, así que se reenvían igual (un `starting` se informa como
+`fail`); solo una reserva (`claim`) se descarta. Cambio real, que pone en
+cuarentena un intento posiblemente enviado (y descarta una reserva): sesión
+nueva, la serie bajo otra impresora, otra serie en ese `nativeId`, la serie dos
+veces (ambigua) o en estado `conflict`. Una impresora offline que el adaptador
+informe sin serie cuenta como otra serie (cuarentena, conservador).
 
 ## Planificación por serie (D20)
 
@@ -89,26 +126,31 @@ termina el último, así el heartbeat no se pierde y la PC sigue presente (TTL d
 30 s en BE04). Con intentos de 12 s en cada ronda de 15 s el mayor intervalo
 entre heartbeats medido es 15 s (sin diferir: 30 s).
 
-Cada ronda examina primero producción. Una serie solo admite un intento a la vez,
+Un ciclo diferido no admite intentos nuevos (X5): el heartbeat espera como
+mucho a los intentos que ya corrían. Con dos impresoras e intentos de 20 s
+escalonados, el mayor intervalo medido es 25 s (antes, más de 30 s).
+
+Cada ronda examina primero producción y, cuando terminó su parte, capacitación
+(una cola vacía libera la serie enseguida). Una serie solo admite un intento a la vez,
 desde antes del claim hasta la respuesta final. Otras series progresan en paralelo.
 Las solicitudes simultáneas de un perfil comparten la barrera de credenciales:
 un rechazo invalida la restauración por cualquier otra respuesta. Antes de entrar
 en start se vuelve a comprobar la prioridad. Un intento iniciado tiene preferencia
 para conciliación sin envío, incluso tras reiniciar con otro UUID de impresora.
 
-Un 204 de BE04 también puede significar cola ocupada. No existe prueba positiva
-de cola libre para una serie compartida: **no se inicia capacitación en ella**.
-BE-03 responde impresora `null` con generación 0 solo para una serie que no puede
-vincular (duplicada o en conflicto); una impresora real de producción se vincula
-sola y pasa a generación 1 o más. Por eso toda fila que informa producción, con o
-sin impresora y con cualquier generación, cuenta como de producción. Como ambos
-perfiles usan el mismo adaptador de la PC, el perfil de producción informa toda
-impresora que capacitación podría ver: **capacitación solo se simula en una
-instalación sin perfil de producción configurado ni registrado nunca en este
-diario**. Omitir el perfil de producción después no libera nada. La capacitación
-física está apagada (S2, `TRAINING_PHYSICAL_ENABLED`); si algún día se habilita,
-requiere una impresora exclusiva en una PC cuyo perfil de producción nunca la
-informe, es decir, una PC sin producción. Las pruebas con varias impresoras usan
+Capacitación (S2, A-017): **la capacitación simulada corre en cualquier PC**,
+también en una con perfil de producción y sobre una serie compartida, porque un
+trabajo de capacitación siempre va al simulador y nunca al adaptador físico. La
+prioridad de producción (D20) se mantiene con las mismas reglas: producción
+primero en cada ronda, una serie por vez, un registro de producción en la serie
+bloquea el inicio de capacitación y se vuelve a comprobar antes de start.
+**La capacitación física** (todavía no existe adaptador físico, T8) solo con
+`TRAINING_PHYSICAL_ENABLED` (apagado) y solo en una instalación sin perfil de
+producción configurado ni registrado nunca en este diario: un 204 de BE04 puede
+significar cola ocupada y BE-03 responde impresora `null` con generación 0 para
+una serie que no puede vincular (duplicada o en conflicto), así que ninguna
+serie que producción informe recibe capacitación física. Omitir el perfil de
+producción después no lo libera. Las pruebas con varias impresoras usan
 dispositivos sintéticos `sim:<número>`.
 
 ## Procesamiento
@@ -128,11 +170,23 @@ dispositivos sintéticos `sim:<número>`.
    se convierte en un instante del reloj monótono (`performance.now`) medido
    desde que salió la solicitud, menos 2 s de margen (resolución de 1 s del
    encabezado y deriva entre proxy y base). Ya vencido según el propio `Date` de
-   la respuesta: `expired` o `conflict` antes de start. Sin `Date` válido no hay
-   veto por tiempo y decide el backend. Un reloj local adelantado o atrasado
-   (±31 s, ±60 s probados) no cambia nada. El backend autoriza start y renew. Un 409 a claim, start o renew (o a un `fail` por
-   `definitelyNotSent`) devuelve `conflict`: no se enviaron bytes, se descarta la
-   reserva local sin cuarentena y el backend decide el estado del trabajo. BE04
+   la respuesta: `expired` o `conflict` antes de start. Se usa el límite más
+   estrecho de todas las respuestas con `Date` (claim, start, renew): una
+   respuesta sin `Date` conserva el límite anterior, y un renew con `Date`
+   reemplaza el lease más corto de start. Si ninguna trae `Date` no hay veto por
+   tiempo y decide el backend; el único límite local que queda es la ventana de
+   inventario (30 s desde el último reporte confirmado), que `current()` exige
+   antes de cada paso. Un reloj local adelantado o atrasado
+   (±31 s, ±60 s probados) no cambia nada. Un reloj del proxy adelantado sí
+   produce vetos locales: cada uno se registra (`attempt.veto`) y, tras dos
+   seguidos, el perfil deja de pedir trabajos nuevos con espera creciente
+   (10 s a 160 s, `attempt.backoff`) y `processOne` devuelve `clockSkew`, en vez
+   de gastar en silencio los inicios de cada trabajo; un envío que pasa el
+   control reinicia la cuenta. El backend autoriza start y renew. Un 409 a claim
+   o start (o a un `fail` por `definitelyNotSent`) devuelve `conflict`: no se
+   enviaron bytes, se descarta la reserva local sin cuarentena y el backend
+   decide el estado del trabajo. Un 409 al renovar se informa `fail` con
+   `definitelyNotSent` (B-006), para que BE04 pueda volver a encolarlo. BE04
    responde el mismo 409 a lease vencido, binding obsoleto o token ajeno; no se
    distingue una pérdida de titularidad de un conflicto pasajero, y ninguno de
    los dos autoriza enviar. No prueba caducidad.
@@ -158,11 +212,11 @@ en disco antes de la llamada que la sigue.
 | Fase | Se confirma antes de | Puede haber bytes enviados | Cómo termina |
 |---|---|---|---|
 | `claim` | claim (con `requestId`) | No | 204 o snapshot vencido: termina. 401/403/404/409/422, snapshot inválido o intento ya terminado: se descarta. Respuesta perdida: se repite el mismo `requestId`. Cambio de titularidad o sesión: se descarta. Nunca `uncertain` ni `quarantined`. |
-| `starting` | start y renew | No | Start rechazado o 401/403: se descarta. Cualquier otra interrupción (respuesta perdida, lease inválido, titularidad perdida, caída del proceso, 409 al renovar): recibo `fail` con `definitelyNotSent`. Nunca `uncertain` ni `quarantined`. |
+| `starting` | start y renew | No | Start rechazado o 401/403: se descarta. Cualquier otra interrupción (respuesta perdida, lease inválido, titularidad perdida, caída del proceso, 409 al renovar, generación nueva): recibo `fail` con `definitelyNotSent`. Excepción: sin flush de directorio y tras una parada no limpia, se trata como `sending` (X2). Nunca `quarantined`. |
 | `sending` | la única llamada al simulador | Sí, desde aquí | Lease, vencimiento o titularidad vencidos antes de llamar: `fail` con `definitelyNotSent`. Resultado `accepted`: `ack`; `definitelyNotSent`: `fail`; otro resultado, excepción o caída: `uncertain`. |
-| `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain`: pasa a `uncertain`. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista o no aparezca (AC10). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio de titularidad de un recibo que no es `fail`: `quarantined`. |
+| `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain`: pasa a `uncertain`. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista, no aparezca, aparezca offline/deshabilitada o con otra generación (AC10, R1-002). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio real de titularidad de un recibo que no es `fail`: `quarantined`. |
 | `uncertain` | — | Quizás | Bloqueo persistente: BE04 tiene el trabajo `uncertain` para este intento. Solo lo libera la regla de resolución. |
-| `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, generación distinta, serie o puerto ambiguos, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
+| `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, la serie bajo otra impresora, otra serie en el puerto, serie ambigua o en conflicto, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
 
 Un bloqueo `uncertain` o `quarantined` impide reservas para su impresora y su
 serie en ambos entornos (D20), incluido un residuo de capacitación sobre una
@@ -205,5 +259,22 @@ En esos casos, primero verificar en la impresora y en Trazamar qué se imprimió
 luego volver a configurar el perfil que falta para que la regla lo resuelva o,
 como último recurso, reiniciar el diario (nueva instalación y nuevo vínculo, se
 pierden los contadores y el `installationId`).
+
+## Logs (A-018.6)
+
+`createAgent({ ..., logger })` acepta una función que recibe un objeto por
+evento: `{ level, event, ...campos }`. Sin `logger` no se registra nada (T8 lo
+conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`),
+`attempt.start`, `attempt.send` (`outcome`), `attempt.receipt` (`action`,
+`http` o `status`), `attempt.veto` (`reason`: `expired`, `lease`, `deadline` u
+`ownership`), `attempt.backoff`, `attempt.drop`, `attempt.quarantine`,
+`journal.quarantine` y `journal.drop` (`reason`: `session`, `device`,
+`ambiguous` o `generation`), `journal.release`, `journal.recover` y
+`journal.error` (`code`). Solo pasan los campos `env`, `printerId`, `jobId`,
+`attemptId`, `phase`, `action`, `status`, `outcome`, `reason`, `errorCode`,
+`http`, `count` y `code`, con números, booleanos o textos de identificador de
+hasta 40 caracteres: nunca el ZPL, la credencial, el token del claim ni el
+código de vínculo (un token de 43 caracteres no entra). Un `logger` que falla
+no cambia el intento.
 
 Validación: `node --test tests/*.test.js` y `npm run test-parser`.

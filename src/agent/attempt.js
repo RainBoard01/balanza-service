@@ -26,7 +26,8 @@ function validLease(lease, record) {
 // C3: BE04 deadlines are on the server clock and never compared with the local
 // wall clock (D20). A reply's Date header (1 s resolution, generated after the
 // request left) maps them to the monotonic clock as of when the request was
-// sent. Without a Date the agent never vetoes on time and relies on BE04.
+// sent. Without a Date the agent never vetoes on time and relies on BE04 (and
+// on the 30 s inventory window, which current() enforces).
 const margin = 1000 + 1000; // header resolution + server clock drift (proxy vs database)
 function serverClock(response, sent) {
   const now = Date.parse(response.headers?.get?.('date') ?? '');
@@ -51,7 +52,10 @@ const statuses = { ack: ['simulated', 'uncertain'], fail: ['queued', 'failed'], 
 const notSent = { outcome: 'definitelyNotSent' };
 const rejected = [401, 403, 404, 409, 422];
 
-async function processAttempt({ env, origin, printerId, journal, registration, bindings, adapter, post, json, uuid, canStart }) {
+// `veto(true)` reports a local time veto, `veto(false)` a send that passed the
+// deadline check (A-020). `log` receives structured events, never the payload.
+async function processAttempt({ env, origin, printerId, journal, registration, bindings, adapter, post, json, uuid,
+  canStart, log = () => {}, veto = () => {} }) {
   if (!journal || !isSimulator(adapter) || !uuid(printerId)) return 'blocked';
   let record = journal.pending(env, printerId);
   if (['quarantined', 'uncertain'].includes(record?.phase)) return record.phase;
@@ -64,8 +68,20 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     const { bindingGeneration, serial, nativeId } = binding;
     Object.assign(owner, { printerId, bindingGeneration, serial, nativeId });
   }
-  const save = phase => journal.save(record, phase);
-  const drop = () => journal.finish(record, 'conflict');
+  const note = (level, event, data) => log(level, event,
+    { env, printerId, jobId: record?.id, attemptId: record?.proof?.attemptId, ...data });
+  const save = phase => {
+    if (phase === 'quarantined') note('warn', 'attempt.quarantine', { phase: record.phase });
+    return journal.save(record, phase);
+  };
+  const drop = () => {
+    note('info', 'attempt.drop', { phase: record.phase });
+    return journal.finish(record, 'conflict');
+  };
+  function vetoed(reason) {
+    note('warn', 'attempt.veto', { reason });
+    if (reason !== 'ownership') veto(true);
+  }
   const current = () => {
     journal.check();
     return !!binding && bindings().get(printerId)?.sequence === binding.sequence;
@@ -90,7 +106,8 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   async function receipt() {
     const { action, fields } = record.outcome;
     journal.check();
-    const { status, body } = await send(action, { ...record.proof, ...fields });
+    const { status, body, lost } = await send(action, { ...record.proof, ...fields });
+    note(status || lost ? 'warn' : 'info', 'attempt.receipt', { action, http: status, status: lost ? 'lost' : body?.status });
     // No byte was sent: BE04 answers 409 for an expired lease, a stale binding
     // or a job that never started alike. Drop it, never quarantine.
     if (rejected.includes(status)) return unsent(record) ? drop() : save('quarantined');
@@ -103,14 +120,18 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
 
   function report(result) {
     record.outcome = outcome(result);
+    if (result !== notSent) note('info', 'attempt.send', { outcome: result?.outcome ?? 'unknown' });
     save('receipt');
     return receipt();
   }
 
   if (record) {
-    // A recorded attempt is only reconciled. Its proof is void under another
-    // owner (BE04 checks session and binding generation): fence only a send.
-    if (Object.entries(owner).some(([key, value]) => record[key] !== value)) {
+    // A recorded attempt is only reconciled. Its proof is void in another
+    // session and its printer is another device under another serial or
+    // nativeId: fence only a send. R1-002: BE04 accepts a result with its
+    // proof under any binding generation; only a reservation is lost.
+    const changed = Object.keys(owner).filter(key => record[key] !== owner[key]);
+    if (changed.some(key => key !== 'bindingGeneration') || (changed.length && record.phase === 'claim')) {
       return unsent(record) ? drop() : save('quarantined');
     }
     if (record.phase === 'receipt') return receipt();
@@ -126,19 +147,31 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     save('claim');
   }
   const claimed = await send('claim', { printerId, bindingGeneration, requestId: record.requestId });
+  const job = claimed.body;
+  note(job || claimed.status === 204 ? 'info' : 'warn', 'attempt.claim',
+    { http: claimed.status, status: job ? 'claimed' : claimed.lost ? 'lost' : undefined });
   if (claimed.status === 204) return journal.finish(record, 'empty');
   if (rejected.includes(claimed.status)) return drop();
-  const job = claimed.body;
   if (!job) return 'pending';
   // An invalid or replayed snapshot is dropped before `starting`: no byte.
   if (!validClaim(job, record, uuid) || journal.finished(env, job.attemptId)) return drop();
   const { id, attemptId, claimToken, copies, createdAt, expiresAt } = job;
   Object.assign(record, { id, copies, createdAt, expiresAt, proof: { attemptId, claimToken, bindingGeneration } });
-  if (lapsed(claimed.clock, expiresAt)) return journal.finish(record, 'expired');
-  if (lapsed(claimed.clock, job.leaseUntil)) return journal.finish(record, 'conflict');
+  if (lapsed(claimed.clock, expiresAt)) {
+    vetoed('expired');
+    return journal.finish(record, 'expired');
+  }
+  if (lapsed(claimed.clock, job.leaseUntil)) {
+    vetoed('lease');
+    return journal.finish(record, 'conflict');
+  }
   if (!current() || !canStart()) return 'pending';
   save('starting');
-  let until;
+  note('info', 'attempt.start');
+  // A-020: the tightest bound of any dated reply. A reply without Date keeps
+  // the earlier bound; a dated renew supersedes the shorter start lease.
+  let lease = deadline(claimed.clock, job.leaseUntil);
+  let expiry = deadline(claimed.clock, expiresAt);
   for (const action of ['start', 'renew']) {
     // From here on BE04 may hold a `printing` job: every exit reports the
     // proven non-send so it can requeue it (B-006), except a refused start.
@@ -146,14 +179,22 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     const { status, body, clock } = await send(action, record.proof);
     if ([401, 403].includes(status) || (action === 'start' && rejected.includes(status))) return drop();
     if (!validLease(body, record)) return report(notSent);
-    // The last reply (renew) sets the deadline, not the earlier start lease.
-    until = Math.min(deadline(clock, body.leaseUntil), deadline(clock, expiresAt));
+    if (clock) lease = deadline(clock, body.leaseUntil);
+    expiry = Math.min(expiry, deadline(clock, expiresAt));
   }
   if (!current()) return report(notSent);
   save('sending');
   // The inventory window, lease or job may lapse while the fence is published.
   // Local time can only veto: report the proven non-send, never send on doubt.
-  if (!current() || performance.now() >= until) return report(notSent);
+  if (!current()) {
+    vetoed('ownership');
+    return report(notSent);
+  }
+  if (performance.now() >= Math.min(lease, expiry)) {
+    vetoed('deadline');
+    return report(notSent);
+  }
+  veto(false);
   let result;
   try { result = await adapter.sendRaw(nativeId, Buffer.from(job.zplPayload)); } catch { /* ambiguous */ }
   return report(result);

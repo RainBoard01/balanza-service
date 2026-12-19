@@ -49,6 +49,11 @@ async function run(options, scenario, sequence) {
   if (scenario.startsWith('deny')) fixtures[origin].ack = { status: Number(scenario.slice(4)) };
   if (scenario === 'renewConflictFail') Object.assign(fixtures[origin], { renew: { status: 409 }, fail: { status: 409 } });
   if (scenario === 'unplugged') fixtures[origin].discover.body.devices = [];
+  // BE-03 answers printer null with the same generation for an offline or a
+  // disabled/unapproved printer (inventory.js replace()).
+  const [row] = fixtures[origin].discover.body.devices;
+  if (['offline', 'disabled', 'swapped'].includes(scenario)) row.printerId = null;
+  if (scenario === 'stolen') row.printerId = 'eeeeeeee-1234-1234-1234-123456789abc';
   if (scenario === 'both') {
     const training = { ...registration, agentToken: 'u'.repeat(43) };
     profiles.training = { origin: 'https://train.test', registration: training };
@@ -58,7 +63,8 @@ async function run(options, scenario, sequence) {
   const request = scriptedTransport(fixtures);
   const devices = scenario === 'ambiguous' ? ['sim:1', 'sim:2'].map(nativeId => ({
     nativeId, serial: 'SIM-001', status: 'ready',
-  })) : undefined;
+  })) : scenario === 'offline' ? [{ nativeId: 'sim:1', serial: 'SIM-001', status: 'offline' }]
+    : scenario === 'swapped' ? [{ nativeId: 'sim:1', serial: 'SIM-009', status: 'ready' }] : undefined;
   const adapter = createSimulator({ devices, faults: ['partial', 'preSend'].includes(scenario) ? [scenario] : [] });
   if (scenario === 'media') adapter.setMediaReady(false);
   if (scenario === 'unplugged') adapter.setConnected(false);
@@ -103,7 +109,11 @@ async function run(options, scenario, sequence) {
       return rename(...args);
     };
   }
-  const result = scenario === 'movedIdle' ? null : await agent.processOne('production', printerId);
+  if (scenario === 'idleCrash') { // tick only, never stop(): an unclean end
+    require('node:fs').writeSync(1, '{}');
+    process.exit(0);
+  }
+  const result = ['movedIdle', 'idle'].includes(scenario) ? null : await agent.processOne('production', printerId);
   const training = profiles.training && await agent.processOne('training', printerId);
   const history = request.history();
   const routes = history.map(entry => entry.url.split('/').pop());
@@ -125,8 +135,8 @@ if (require.main === module && process.send) {
     process.once('message', () => store.close());
   });
 } else if (require.main === module) {
-  const { key, directory, scenario, sequence } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-  run({ directory, key: Buffer.from(key, 'hex') }, scenario, sequence).then(value => {
+  const { key, directory, durable, scenario, sequence } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+  run({ directory, key: Buffer.from(key, 'hex'), durable }, scenario, sequence).then(value => {
     process.stdout.write(JSON.stringify(value), () => process.exit(0));
   });
 }

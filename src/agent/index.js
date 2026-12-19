@@ -7,6 +7,7 @@ const windowsStore = require('./windows-store');
 const { createDiscovery } = require('./discovery');
 const { scriptedTransport, loopbackTransport, trustedTransport, isLoopback } = require('./simulation-transport');
 const { settled } = require('./resolution');
+const { createLog } = require('./log');
 
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
 
@@ -120,7 +121,8 @@ function makeStore(fixtures, journal) {
   return handle;
 }
 
-function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery }) {
+function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery, logger }) {
+  const log = createLog(logger);
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
   const simulation = discovery?.mode === 'simulator' ? { mode: 'simulator', adapter: discovery.adapter } : null;
   const synthetic = simulationStores.get(store);
@@ -133,7 +135,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     hostname = 'simulator';
   }
   const journal = synthetic?.journal;
-  journal?.attach();
+  journal?.attach(log);
   const processors = new Map();
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
   const active = new Set();
@@ -216,7 +218,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return 'relink';
-      if (result) journal?.quarantine(env, result.owners, result.observed);
+      if (result) journal?.quarantine(env, result.observed);
       if (state === 'online' && !shutdown) await resolve(registration);
       await store.write(env, { ...marker, registration });
       if (!shutdown) inventory.publish(result);
@@ -301,13 +303,30 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         }
       }
     }
+    // A-020: two local time vetoes in a row (e.g. a proxy clock ahead) hold
+    // new claims with a growing backoff, so jobs do not burn their starts.
+    let vetoes = 0;
+    const skew = backoff();
+    function veto(lapsed) {
+      if (!lapsed) {
+        vetoes = 0;
+        return skew.reset();
+      }
+      if (++vetoes < 2) return;
+      skew.fail();
+      log('warn', 'attempt.backoff', { env, reason: 'clock', count: vetoes });
+    }
     if (journal && simulation) processors.set(env, (printerId, canStart) => {
-      if (shutdown || running || duplicated) return 'blocked';
+      // X5: a deferred cycle admits no new attempt, so a heartbeat waits for
+      // at most the attempts already running.
+      if (shutdown || running || deferred || duplicated) return 'blocked';
+      const prior = journal.pending(env, printerId);
+      if (vetoes >= 2 && !skew.ready() && (!prior || prior.phase === 'claim')) return 'clockSkew';
       processing++;
       const work = require('./attempt').processAttempt({
         env, origin, printerId, journal, adapter: simulation.adapter, json, uuid,
         registration: (held ?? store.read(env))?.registration, bindings: inventory.bindings, canStart,
-        post: postAttempt,
+        post: postAttempt, log, veto,
       }).catch(() => 'pending').finally(() => {
         active.delete(work);
         processing--;
@@ -365,6 +384,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     start() {
       if (shutdown && active.size) return tick();
       shutdown = undefined;
+      try { journal?.mark(false); } catch { /* closed: every attempt blocks */ }
       if (!timer) timer = setInterval(tick, 10000);
       if (!processors.size || pollTimer) return tick();
       pollTimer = setInterval(scheduler.poll, 15000);
@@ -380,10 +400,16 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       clearInterval(timer);
       timer = undefined;
       let deadline;
-      shutdown = active.size ? Promise.race([
+      shutdown = (active.size ? Promise.race([
         Promise.all(active).then(() => true),
         new Promise(resolve => { deadline = setTimeout(() => resolve(false), 15000); }),
-      ]).finally(() => clearTimeout(deadline)) : Promise.resolve(true);
+      ]).finally(() => clearTimeout(deadline)) : Promise.resolve(true)).then(drained => {
+        // X2: the clean mark only after every attempt ended; a later start clears it.
+        if (drained && shutdown) {
+          try { journal?.mark(true); } catch { return false; }
+        }
+        return drained;
+      });
       return shutdown;
     },
   };

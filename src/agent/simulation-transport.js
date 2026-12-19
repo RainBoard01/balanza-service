@@ -45,17 +45,21 @@ function scriptedTransport(fixtures) {
       history.push(entry);
     }
     if (history.length > 64) history.shift();
-    const entries = profile?.[route];
+    // A queue per printer (`claim:<printerId>`) or per job (`<jobId>/<action>`)
+    // takes precedence over the route's shared queue.
+    const keyed = route === 'claim' ? `claim:${JSON.parse(body).printerId}` : pathname.split('/').slice(-2).join('/');
+    const entries = profile?.[keyed] ?? profile?.[route];
     const reply = Array.isArray(entries) ? entries.shift() : entries;
     if (reply?.expected && (!authenticated || !isDeepStrictEqual(reply.expected, JSON.parse(body)))) {
       return new Response(null, { status: 422 });
     }
     if (!reply || reply.lost) throw Error('Sin respuesta simulada.');
     // `delay` holds the reply (on the timers the test controls); like Node's HTTP
-    // server every reply carries a Date unless `date: null` removes it.
+    // server every reply carries a Date unless `date: null` removes it or a
+    // string replaces it.
     if (reply.delay) await new Promise(resolve => setTimeout(resolve, reply.delay));
     const status = reply.status ?? 200;
-    const init = { status, headers: reply.date === null ? {} : { date: new Date(serverClock()).toUTCString() } };
+    const init = { status, headers: reply.date === null ? {} : { date: reply.date ?? new Date(serverClock()).toUTCString() } };
     return reply.body === undefined ? new Response(null, init) : Response.json(reply.body, init);
   }
   request.history = () => structuredClone(history);
