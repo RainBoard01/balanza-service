@@ -13,15 +13,17 @@ const encoded = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-Encoded
 // for a missing profile or inbox). Anything else fails closed with a code the
 // agent logs (index.js `agent.state` reason=store); stdout itself is never logged.
 const failure = (message, code) => Object.assign(Error(message), { code });
+// D7 (T9b): exit 3, %ProgramData%\TrazamarAgent is missing; exit 4, it is unsafe.
+const exits = new Map([[3, 'STORE_MISSING'], [4, 'STORE_UNSAFE']]);
 
 async function invoke(operation, env, value) {
   if (process.platform !== 'win32') throw failure('Service storage unavailable', 'STORE_UNAVAILABLE');
   const script = await readFile(path.join(__dirname, 'profile-store.ps1'), 'utf8');
   const result = await new Promise((resolve, reject) => {
-    const fail = () => reject(failure('Service storage unavailable', 'STORE_UNAVAILABLE'));
+    const fail = code => reject(failure('Service storage unavailable', exits.get(code) ?? 'STORE_UNAVAILABLE'));
     const child = execFile(shell(), encoded(script), { timeout: 8000, windowsHide: true, maxBuffer: 16384 },
-      (error, stdout) => error ? fail() : resolve(stdout));
-    child.stdin.on('error', fail);
+      (error, stdout) => error ? fail(error.code) : resolve(stdout));
+    child.stdin.on('error', () => fail());
     child.stdin.end(JSON.stringify({ operation, env, value }));
   });
   if (!result.trim()) throw failure('Empty service storage response', 'STORE_EMPTY_OUTPUT');

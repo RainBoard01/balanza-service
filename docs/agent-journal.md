@@ -154,6 +154,17 @@ Un ciclo diferido no admite intentos nuevos (X5): el heartbeat espera como
 mucho a los intentos que ya corrían. Con dos impresoras e intentos de 20 s
 escalonados, el mayor intervalo medido es 25 s (antes, más de 30 s).
 
+`poll()` vacía la cola (D3, T9b): una impresora cuyo trabajo terminó (`ack`, o
+un `fail` respondido `failed`) pide el siguiente enseguida, ronda tras ronda,
+hasta un 204 o cualquier otro resultado (un `fail` respondido `queued` vuelve a
+la cola del mismo trabajo y espera el poll siguiente; también los vetos de
+reloj, los errores y los bloqueos cortan). Un ciclo de inventario pendiente
+corta el vaciado (X5 bloquea intentos nuevos) y el poll siguiente lo retoma.
+Mientras capacitación vacía su cola, cada ronda vuelve a preguntar primero a
+todas las impresoras de producción. Diez trabajos en una impresora terminan en
+una sola ronda de `poll()`; con trabajos continuos en dos impresoras el mayor
+intervalo medido entre heartbeats sigue en 12 s (máximo admitido 25 s).
+
 Cada ronda examina primero producción y, cuando terminó su parte, capacitación
 (una cola vacía libera la serie enseguida). Una serie solo admite un intento a la vez,
 desde antes del claim hasta la respuesta final. Otras series progresan en paralelo.
@@ -315,7 +326,9 @@ evento: `{ level, event, ...campos }`. Sin `logger` no se registra nada (T8 lo
 conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`; un
 poll vacío, `http=204`, va en `debug`, que el log del servicio descarta con su
 nivel `info` por defecto: F3),
-`attempt.start`, `attempt.send` (`outcome`), `attempt.receipt` (`action`,
+`attempt.start`, `attempt.send` (`outcome`), `attempt.recover` (D6: un registro
+`sending` hallado al arrancar tras una parada no limpia, `outcome=possiblySent`
+`reason=uncleanStop`; este proceso no envió nada), `attempt.receipt` (`action`,
 `http` o `status`), `attempt.veto` (`reason`: `expired`, `lease`, `deadline` u
 `ownership`), `attempt.backoff`, `attempt.drop`, `attempt.quarantine`,
 `inventory.sequence` (`reason`: `stale` o `fallback`; `count`: la secuencia

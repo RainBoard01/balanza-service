@@ -10,6 +10,10 @@
 const { parentPort, workerData } = require('node:worker_threads');
 const { createLog, toPort } = require('./log');
 
+// D7 (T9b): why the creation failed, by the windows-store.js code (runtime.js
+// gives the journal ACL probe's refusal the same STORE_UNSAFE).
+const failures = new Map([['STORE_MISSING', 'folderMissing'], ['STORE_UNSAFE', 'folderUnsafe']]);
+
 async function serve(port, config, create) {
   const logger = toPort(port);
   const log = createLog(logger);
@@ -24,7 +28,7 @@ async function serve(port, config, create) {
     agent = await create({ config, logger });
   } catch (error) {
     // Fixed shape only: an error message may carry an origin or a path.
-    log('error', 'agent.failed', { reason: 'create' });
+    log('error', 'agent.failed', { reason: failures.get(error?.code) ?? 'create' });
     throw error;
   }
   if (!requested) {

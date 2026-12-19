@@ -142,9 +142,12 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     return journal.finish(record, body.status);
   }
 
-  function report(result) {
+  // D6 (T9b): a `sending` record met at recovery was left by a process that
+  // did not end cleanly; this one sent nothing, so it is no attempt.send.
+  function report(result, recovered) {
     record.outcome = outcome(result);
-    if (result !== notSent) note('info', 'attempt.send', { outcome: result?.outcome ?? 'unknown' });
+    if (recovered) note('warn', 'attempt.recover', { outcome: 'possiblySent', reason: 'uncleanStop' });
+    else if (result !== notSent) note('info', 'attempt.send', { outcome: result?.outcome ?? 'unknown' });
     save('receipt');
     return receipt();
   }
@@ -161,7 +164,7 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
     if (record.phase === 'receipt') return receipt();
     // `starting` precedes every byte; a crash after `sending` is ambiguous,
     // even if sendRaw never returned.
-    if (record.phase !== 'claim') return report(record.phase === 'starting' ? notSent : null);
+    if (record.phase !== 'claim') return report(record.phase === 'starting' ? notSent : null, record.phase === 'sending');
   }
   if (!binding) return 'blocked';
   const { bindingGeneration, nativeId } = binding;

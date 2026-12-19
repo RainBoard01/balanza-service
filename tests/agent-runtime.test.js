@@ -230,6 +230,18 @@ test('runtime: an invalid config or sealed key opens nothing', async t => {
   assert.deepEqual(request.history(), []);
 });
 
+// D7 (T9b): a journal folder refused by the ACL probe is reported as unsafe (agent.failed reason=folderUnsafe).
+test('runtime: a journal folder the ACL probe refuses fails with STORE_UNSAFE; other failures carry no code', async t => {
+  const directory = privateDirectory(t);
+  for (const refuse of [() => false, () => { throw Error('acl'); }]) {
+    await assert.rejects(createRuntime({ config: valid, store: windowsDouble(directory), request: scriptedTransport({}),
+      platform: 'win32', probe: refuse }), { code: 'STORE_UNSAFE' });
+  }
+  await assert.rejects(createRuntime({ config: valid, store: windowsDouble(directory, randomBytes(31).toString('base64')),
+    request: scriptedTransport({}), platform: 'win32', probe: () => true }), error => error.code === undefined);
+  assert.deepEqual(fs.readdirSync(directory), []);
+});
+
 test('runtime: the simulated printer serial is unique per installation', async t => {
   const reports = [];
   for (let i = 0; i < 2; i++) {

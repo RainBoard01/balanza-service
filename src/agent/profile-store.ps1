@@ -124,7 +124,8 @@ function Assert-FixedVolume($drive) {
     if (-not $drive.IsReady -or $drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'volume' }
 }
 
-# T9a: the contract with windows-store.js is exit 0 and exactly one JSON value on stdout (any failure: exit 1, nothing).
+# T9a: the contract with windows-store.js is exit 0 and exactly one JSON value on stdout (any failure: exit 1, nothing;
+# D7: exit 3 or 4 for a missing or unsafe agent folder, nothing).
 # Windows PowerShell 5.1 writes nothing for ConvertTo-Json -InputObject $null, so a missing profile or inbox is the
 # literal null. -InputObject, never the pipeline: an empty or single-element array stays one value.
 function ConvertTo-StoreJson($value) {
@@ -138,9 +139,13 @@ function Execute($request) {
     if ($parent.FullName -notmatch '^[A-Za-z]:\\ProgramData$' -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'parent' }
     Assert-FixedVolume ([IO.DriveInfo]::new($parent.Root.FullName))
     $root = Join-Path $parent.FullName 'TrazamarAgent'
-    $directory = Get-Item -LiteralPath $root -Force
-    if (!$directory.PSIsContainer) { throw 'directory' }
-    Assert-Private $directory
+    # D7 (T9b): a missing (exit 3) or unsafe (exit 4) agent folder has its own exit code for the agent's log.
+    try { $directory = Get-Item -LiteralPath $root -Force }
+    catch [System.Management.Automation.ItemNotFoundException] { throw 'root missing' }
+    try {
+        if (!$directory.PSIsContainer) { throw 'directory' }
+        Assert-Private $directory
+    } catch { throw 'root unsafe' }
     if ($request.operation -eq 'journal') {
         # Created inside the private root, so it inherits its protected DACL;
         # Node checks the directory ACL again right before opening it.
@@ -190,4 +195,8 @@ try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $result = Execute ([Console]::In.ReadToEnd() | ConvertFrom-Json)
     [Console]::Write((ConvertTo-StoreJson $result))
-} catch { exit 1 }
+} catch {
+    if ("$_" -eq 'root missing') { exit 3 }
+    if ("$_" -eq 'root unsafe') { exit 4 }
+    exit 1
+}

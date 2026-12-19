@@ -18,8 +18,8 @@ Lo hace un administrador, una vez por equipo:
    no trae el bloque: copiarlo del ejemplo de abajo. Sin bloque, o con
    `enabled` distinto de `true`, el agente queda apagado.
 2. «Reiniciar Servicio». En `logs\service.log` aparecen las líneas
-   `[agente] …`; un bloque inválido deja `[agente] Configuración del agente
-   inválida: <clave>. El agente no se inicia; la balanza sigue.`
+   `[agente] …`; un bloque inválido deja `[agente] Configuracion del agente
+   invalida: <clave>. El agente no se inicia; la balanza sigue.` (sin acentos, D7).
 3. En Trazamar, «Vincular PC nuevo» da un código de 8 dígitos; en la estación,
    «Vincular agente de impresion» lo entrega (ver
    [soporte del instalador](soporte-instalador.md)).
@@ -154,7 +154,9 @@ cambia en el servicio y la lectura de la balanza no se toca (D01).
   `toPort(parentPort)`: abrir el diario (PowerShell, DPAPI y sonda de ACL), el
   almacén, los commits y los intentos corren ahí, nunca en el hilo de la
   balanza.
-- Si la creación falla (`[agente] agent.failed reason=create`) o el hilo
+- Si la creación falla (`[agente] agent.failed reason=<motivo>`: `folderMissing`
+  falta `%ProgramData%\TrazamarAgent`, `folderUnsafe` esa carpeta o su
+  `journal` no tienen los permisos seguros, `create` cualquier otra causa) o el hilo
   termina solo, se registra (nunca el texto del error) y se vuelve a crear a
   los 5 s, duplicando la espera hasta 5 min; un hilo que funcionó al menos 60 s
   empieza otra vez en 5 s.
@@ -175,7 +177,11 @@ pérdida, y nunca lleva ZPL, credenciales, tokens ni códigos de vínculo. El
 hilo principal lo vuelve a filtrar con `createLog` y lo escribe en el log del
 servicio como `[agente] <evento> clave=valor …` con el mismo nivel (`debug`,
 como el poll vacío `attempt.claim http=204`, solo aparece con
-`logging.level: "debug"`). Por qué el agente no trabaja: la última línea
+`logging.level: "debug"`). D5 (T9b): todas las líneas `[agente]`, también
+`[WARN]` y `[ERROR]`, salen por la salida estándar, o sea `logs\service.log`
+(y `logging.file` si está configurado), nunca por `logs\error.log`, que se
+llena con los errores del puerto serie; las líneas de la balanza no cambian.
+D7: el texto de esas líneas es solo ASCII (sin acentos). Por qué el agente no trabaja: la última línea
 `[agente] agent.state env=<perfil> status=<estado> reason=<motivo>` (se repite
 cada hora mientras no cambie; motivos en
 [agent-journal.md](agent-journal.md)), p. ej. `status=offline

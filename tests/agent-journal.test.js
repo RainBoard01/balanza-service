@@ -168,6 +168,10 @@ test('exit after send before outcome commit never re-enters the simulator', t =>
   assert.equal(next.result, 'uncertain');
   assert.deepEqual(next.routes, ['heartbeat', 'discover', 'uncertain']);
   assert.equal(next.sends, 0);
+  // D6 (T9b): a recovery, never logged as a send of this process.
+  assert.deepEqual(next.logs.filter(entry => ['attempt.send', 'attempt.recover'].includes(entry.event)),
+    [{ level: 'warn', event: 'attempt.recover', env: 'production', printerId, jobId: 'dddddddd-1234-1234-1234-123456789abc',
+      attemptId: proof.attemptId, outcome: 'possiblySent', reason: 'uncleanStop' }]);
 });
 
 // R1-002: BE04 accepts a result with its proof whatever the current binding.
@@ -228,6 +232,9 @@ test('without a directory flush, starting after an unclean stop is reported unce
   assert.equal(next.result, 'uncertain');
   assert.deepEqual(next.routes, ['heartbeat', 'discover', 'uncertain']);
   assert.equal(next.sends, 0);
+  // D6 (T9b): nothing was sent by this process, so no attempt.send line.
+  assert.deepEqual(next.logs.map(({ level, event, outcome, reason }) => [level, event, outcome, reason]), [
+    ['warn', 'attempt.recover', 'possiblySent', 'uncleanStop'], ['info', 'attempt.receipt', undefined, undefined]]);
 });
 
 for (const [middle, routes, state] of [['idle', ['heartbeat', 'discover', 'fail'], 'queued'],

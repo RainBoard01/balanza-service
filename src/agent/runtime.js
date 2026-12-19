@@ -17,8 +17,18 @@ async function createRuntime({ config, env = process.env, logger, store = window
   // openJournal refuses anything but 32 bytes.
   const secret = Buffer.from(typeof encoded === 'string' ? encoded : '', 'base64');
   let journal;
+  // D7 (T9b): a folder the ACL probe refused is reported as unsafe (worker.js).
+  let refused = false;
+  const checked = dir => {
+    refused = true;
+    refused = probe(dir) !== true;
+    return !refused;
+  };
   try {
-    journal = openJournal({ directory, key: secret, configured: true, platform, probe });
+    journal = openJournal({ directory, key: secret, configured: true, platform, probe: checked });
+  } catch (error) {
+    if (refused) throw Object.assign(Error('Journal folder unsafe'), { code: 'STORE_UNSAFE' });
+    throw error;
   } finally { secret.fill(0); }
   try {
     // One simulated printer whose serial is unique per installation, so PCs

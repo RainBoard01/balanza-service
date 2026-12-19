@@ -45,17 +45,45 @@ function createScheduler({ journal, inventories, processors, stopping, trainingP
     } catch { return 'blocked'; }
   }
 
+  const ended = ['simulated', 'failed'];
+
   // D20: production first; training gets a shared serial once production's
-  // round ended (an empty queue frees it at once).
-  async function poll() {
+  // round ended (an empty queue frees it at once). `only` (D3) limits the round
+  // to these `env:printerId` keys; `done` collects the printers whose job ended.
+  async function round(only, done) {
     const results = [];
     for (const env of ['production', 'training']) {
       const inventory = inventories.get(env);
       if (!inventory) continue;
       let started = [];
       try { started = journal?.started(env) ?? []; } catch { /* closed: processOne blocks */ }
-      const ids = new Set([...inventory.bindings().keys(), ...started]);
-      results.push(...await Promise.all([...ids].map(id => processOne(env, id))));
+      const ids = [...new Set([...inventory.bindings().keys(), ...started])]
+        .filter(id => !only || only.has(`${env}:${id}`));
+      results.push(...await Promise.all(ids.map(async id => {
+        const result = await processOne(env, id);
+        if (ended.includes(result)) done.add(`${env}:${id}`);
+        return result;
+      })));
+    }
+    return results;
+  }
+
+  // D3 (T9b): a printer whose job ended (ack, or a fail answered `failed`)
+  // claims its next job at once, round after round, until anything else (204,
+  // a requeued `queued`, a backoff, a block). A due cycle ends the drain: X5
+  // blocks new attempts while a cycle waits or runs, so the heartbeat waits for
+  // the attempts in flight only; the next 15 s poll resumes. While training
+  // drains, every production printer is asked first in each round (D20).
+  async function poll() {
+    let done = new Set();
+    const results = await round(undefined, done);
+    while (done.size) {
+      const only = done;
+      if ([...only].some(key => key.startsWith('training:'))) {
+        for (const id of inventories.get('production')?.bindings().keys() ?? []) only.add(`production:${id}`);
+      }
+      done = new Set();
+      results.push(...await round(only, done));
     }
     return results;
   }

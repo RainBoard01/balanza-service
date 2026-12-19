@@ -85,7 +85,9 @@ async function run(options, scenario, sequence) {
     if (scenario === 'locked') return { blocked: true };
     throw error;
   }
-  const agent = createAgent({ origins, request, store, discovery: { mode: 'simulator', adapter } });
+  const logs = [];
+  const agent = createAgent({ origins, request, store, discovery: { mode: 'simulator', adapter },
+    logger: entry => entry.event.startsWith('attempt.') && logs.push(entry) });
   await agent.tick();
   if (require.main === module && ((sequence === 1 && ['crash', 'crashStarting', 'failClaim', 'failSending', 'failOutcome',
     'deny401', 'deny403'].includes(scenario)) || later.includes(scenario))) {
@@ -152,7 +154,7 @@ async function run(options, scenario, sequence) {
   const requestId = history.find(entry => entry.url.endsWith('/claim'))?.requestId;
   await agent.stop();
   if (require.main !== module) store.close();
-  return { result, training, routes, history, installationId, requestId, sends: adapter.sendCount() };
+  return { result, training, routes, history, installationId, requestId, sends: adapter.sendCount(), logs };
 }
 
 if (require.main === module && process.send) {

@@ -15,9 +15,27 @@ const { createLog } = require('./log');
 
 const defaults = { first: 5000, max: 300000, stopTimeout: 18000, healthy: 60000 };
 
+// D7 (T9b): NSSM's log files show accented characters broken, so every agent
+// line is ASCII (accents dropped, anything else '?').
+const ascii = text => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7e]/g, '?');
+
+// D5 (T9b): the service Logger prints warn/error on stderr, which NSSM writes to
+// error.log (filled by the scale's serial errors). Agent lines go through the
+// Logger's own info path (stdout, service.log, and its file) with their level's
+// filter and label; the Logger itself and the scale's lines are untouched.
+function stdout(logger, level) {
+  if (!['warn', 'error'].includes(level) || typeof logger._shouldLog !== 'function' ||
+      typeof logger._formatMessage !== 'function') return text => logger[level](text);
+  const view = Object.create(logger, {
+    _shouldLog: { value: () => logger._shouldLog(level) },
+    _formatMessage: { value: (info, ...rest) => logger._formatMessage(level, ...rest) },
+  });
+  return text => view.info(text);
+}
+
 function createRunner({ config, logger, filename = path.join(__dirname, 'worker.js'), timing = {} }) {
   const { first, max, stopTimeout, healthy } = { ...defaults, ...timing };
-  const write = (level, text) => { try { logger[level](`[agente] ${text}`); } catch { /* never reaches the scale */ } };
+  const write = (level, text) => { try { stdout(logger, level)(ascii(`[agente] ${text}`)); } catch { /* never reaches the scale */ } };
   const forward = createLog(({ level, event, ...fields }) =>
     write(level, [event, ...Object.entries(fields).map(([key, value]) => `${key}=${value}`)].join(' ')));
   let block;

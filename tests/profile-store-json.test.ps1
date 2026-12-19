@@ -26,6 +26,8 @@ function Execute($request) {
         'identity:training' { return '0b5f8d3e-3f0e-4c1a-9b8e-2f6d1c7a9e10' }
         'journal:training' { return @{ directory = 'C:\ProgramData\TrazamarAgent\journal'; key = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=' } }
         'write:training' { return $true }
+        'identity:missing' { throw 'root missing' }
+        'identity:unsafe' { throw 'root unsafe' }
         default { throw 'operation' }
     }
 }
@@ -78,6 +80,30 @@ Write-Output 'PASS journal answers one object'
 $run = Invoke-Store 'other' 'training'
 Assert-True ($run.Code -eq 1 -and $run.Bytes.Length -eq 0) "failure exit $($run.Code) stdout [$($run.Text)]"
 Write-Output 'PASS a failure exits 1 with empty stdout'
+
+# D7 (T9b): a missing agent folder exits 3 and an unsafe one 4, with nothing on stdout (STORE_MISSING, STORE_UNSAFE).
+foreach ($pair in @(@('missing', 3), @('unsafe', 4))) {
+    $run = Invoke-Store 'identity' $pair[0]
+    Assert-True ($run.Code -eq $pair[1] -and $run.Bytes.Length -eq 0) "$($pair[0]) exit $($run.Code) stdout [$($run.Text)]"
+}
+# The real root lookup of Execute on a missing path, a file and a folder Assert-Private refuses (inherited DACL).
+$lookup = [regex]::Match($source, "(?ms)^    # D7 \(T9b\).*?catch \{ throw 'root unsafe' \}").Value
+$private = [regex]::Match($source, '(?ms)^function Assert-Private\(.*?^\}').Value
+Assert-True ($lookup -and $private) 'root lookup not found'
+. ([scriptblock]::Create($private))
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$check = [scriptblock]::Create("param(`$root)`n$lookup")
+$base = Join-Path $env:TEMP ('ps-d7-' + [guid]::NewGuid())
+[void](New-Item -ItemType Directory -Path $base)
+try {
+    $file = Join-Path $base 'file'
+    [IO.File]::WriteAllText($file, 'x')
+    foreach ($pair in @(@((Join-Path $base 'missing'), 'root missing'), @($file, 'root unsafe'), @($base, 'root unsafe'))) {
+        try { & $check $pair[0]; $got = 'none' } catch { $got = "$_" }
+        Assert-True ($got -ceq $pair[1]) "root lookup of $($pair[0]): [$got]"
+    }
+} finally { Remove-Item -LiteralPath $base -Recurse -Force }
+Write-Output 'PASS a missing agent folder exits 3, an unsafe one 4'
 
 # The serializer alone, for the values 5.1 mishandles: $null, empty and single-element arrays stay one value.
 $helper = [regex]::Match($source, '(?ms)^function ConvertTo-StoreJson\(.*?^\}').Value

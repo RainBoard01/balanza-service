@@ -29,7 +29,9 @@ function fakeStore(t, replies) {
       calls.push(request);
       const reply = typeof replies[request.operation] === 'function'
         ? replies[request.operation](request) : replies[request.operation];
-      setImmediate(() => reply === null ? callback(Error('exit 1'), '') : callback(null, reply));
+      // `{ exit }`: the process ended with that code and no output.
+      const failed = reply === null ? 1 : reply?.exit;
+      setImmediate(() => failed ? callback(Object.assign(Error(`exit ${failed}`), { code: failed }), '') : callback(null, reply));
     } } };
   });
   const id = require.resolve('../src/agent/windows-store');
@@ -58,6 +60,15 @@ test('windows store: invalid JSON, more than one value and a failed process have
   await assert.rejects(store.take('production'), { code: 'STORE_INVALID_JSON' });
   await assert.rejects(store.identity(), { code: 'STORE_UNAVAILABLE' });
   await assert.rejects(store.write('production', {}), { code: 'STORE_INVALID_JSON' });
+});
+
+// D7 (T9b): profile-store.ps1 exits 3 when %ProgramData%\\TrazamarAgent is missing and 4 when it is unsafe.
+test('windows store: a missing or unsafe agent folder has its own code; other exits stay unavailable', async t => {
+  const { store } = fakeStore(t, { journal: { exit: 3 }, identity: { exit: 4 }, read: { exit: 2 }, take: { exit: 1 } });
+  await assert.rejects(store.journal(), { code: 'STORE_MISSING' });
+  await assert.rejects(store.identity(), { code: 'STORE_UNSAFE' });
+  await assert.rejects(store.read('production'), { code: 'STORE_UNAVAILABLE' });
+  await assert.rejects(store.take('production'), { code: 'STORE_UNAVAILABLE' });
 });
 
 test('windows store: the literal null is a missing profile or inbox; other values pass through', async t => {

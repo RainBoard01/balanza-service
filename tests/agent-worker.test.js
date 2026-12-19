@@ -12,7 +12,10 @@ const http = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { spawn } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const Logger = require('../src/logger');
 const { createRunner } = require('../src/agent/runner');
+const { serve } = require('../src/agent/worker');
 
 const fake = join(__dirname, 'fixtures', 'agent-worker-fake.js');
 const block = mode => ({ enabled: true, adapter: 'simulator', origins: { production: `https://${mode}.example.com` },
@@ -58,7 +61,7 @@ test('off by default: no block, enabled not exactly true or an invalid block nev
   await sleep(150);
   assert.equal(count('fake.created'), 0);
   assert.deepEqual(lines.map(line => line.level), ['warn']);
-  assert.match(lines[0].text, /Configuración del agente inválida: token\./);
+  assert.match(lines[0].text, /Configuracion del agente invalida: token\./);
   assert.doesNotMatch(lines[0].text, /secret-value/);
 });
 
@@ -93,7 +96,7 @@ test('a crashed thread is logged without its message and restarted; a requested 
   const { runner: instance, lines, count } = runner(t, { agent: block('crash') });
   instance.start();
   await until(() => count('fake.created') >= 2);
-  assert.ok(lines.some(line => line.level === 'warn' && /el hilo terminó \(código 1\); reintento en 40 ms/.test(line.text)));
+  assert.ok(lines.some(line => line.level === 'warn' && /el hilo termino \(codigo 1\); reintento en 40 ms/.test(line.text)));
   assert.ok(!lines.some(line => /boom|secret/.test(line.text)), 'error text never logged');
   await instance.stop();
   const created = count('fake.created');
@@ -143,6 +146,66 @@ test('the real worker.js: without the Windows service store the creation fails c
   await until(() => count('reintento en'), 20000);
   assert.ok(lines.some(line => line.text === '[agente] agent.failed reason=create'), JSON.stringify(lines));
   await instance.stop();
+});
+
+// D7 (T9b): NSSM's log files show accented characters broken; every agent line is ASCII.
+test('D7: every agent line is ASCII, whatever the message or the error', async t => {
+  const all = [];
+  for (const [config, timing, stop] of [[{}, {}], [{ agent: { ...block('ok'), token: 'x' } }, {}],
+    [{ agent: block('crash') }, {}, 'fake.created'], [{ agent: block('hang') }, { stopTimeout: 100 }, 'fake.started']]) {
+    const { runner: instance, lines, count } = runner(t, config, timing);
+    instance.start();
+    if (stop) await until(() => count(stop) >= (stop === 'fake.created' ? 2 : 1));
+    await instance.stop();
+    all.push(...lines.map(line => line.text));
+  }
+  assert.ok(all.some(text => /Configuracion del agente invalida/.test(text)) && all.some(text => /termino/.test(text))
+    && all.some(text => /se corta el hilo/.test(text)), JSON.stringify(all));
+  assert.deepEqual(all.filter(text => !/^[\x20-\x7e]*$/.test(text)), []);
+});
+
+// D7: agent.failed names why the agent could not be created with a fixed reason.
+test('D7: a failed creation logs folderMissing, folderUnsafe or create', async () => {
+  for (const [code, reason] of [['STORE_MISSING', 'folderMissing'], ['STORE_UNSAFE', 'folderUnsafe'],
+    ['STORE_UNAVAILABLE', 'create'], [undefined, 'create'], ['constructor', 'create']]) {
+    const port = new EventEmitter();
+    const posted = [];
+    port.postMessage = message => posted.push(message);
+    await assert.rejects(serve(port, {}, () => { throw Object.assign(Error('C:\\ProgramData\\x'), { code }); }));
+    assert.deepEqual(posted, [{ type: 'agent.log', entry: { level: 'error', event: 'agent.failed', reason } }]);
+  }
+});
+
+// D5 (T9b): NSSM writes stderr (console.warn/error) to error.log, which the
+// scale's COM errors fill and rotate in hours. Agent lines go to stdout
+// (service.log) through the service Logger, with their own level label and
+// level filter; the scale's own lines keep their streams.
+test('D5: agent warnings and errors reach stdout and the log file at their level; scale lines are unchanged', async t => {
+  const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'balanza-d5-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const streams = { log: [], debug: [], warn: [], error: [] };
+  for (const method of Object.keys(streams)) t.mock.method(console, method, text => streams[method].push(text));
+  const file = join(dir, 'balanza.log');
+  const logger = new Logger({ level: 'info', file });
+  assert.equal(createRunner({ config: { agent: { ...block('ok'), token: 'x' } }, logger }).start(), false);
+  const failing = createRunner({ config: { agent: block('throw') }, logger, filename: fake, timing: { first: 5000 } });
+  failing.start();
+  await until(() => streams.log.some(text => text.includes('agent.failed')));
+  await failing.stop();
+  logger.warn('balanza sin datos');
+  logger.error('Error: COM1');
+  assert.deepEqual(streams.warn.map(text => text.replace(/^\[[^\]]+\] /, '')), ['[WARN] balanza sin datos']);
+  assert.deepEqual(streams.error.map(text => text.replace(/^\[[^\]]+\] /, '')), ['[ERROR] Error: COM1']);
+  const agent = streams.log.filter(text => text.includes('[agente]')).map(text => text.replace(/^\[[^\]]+\] /, ''));
+  assert.ok(agent.includes('[WARN] [agente] Configuracion del agente invalida: token. El agente no se inicia; la balanza sigue.'), JSON.stringify(agent));
+  assert.ok(agent.includes('[ERROR] [agente] agent.failed reason=create'), JSON.stringify(agent));
+  assert.ok(agent.includes('[INFO] [agente] fake.created reason=throw'), JSON.stringify(agent));
+  const written = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(text => text.replace(/^\[[^\]]+\] /, ''));
+  for (const text of [...agent, '[WARN] balanza sin datos']) assert.ok(written.includes(text), text);
+  // The service level still filters agent lines: at error, a warning is dropped.
+  streams.log.length = 0;
+  createRunner({ config: { agent: { ...block('ok'), token: 'x' } }, logger: new Logger({ level: 'error' }) }).start();
+  assert.deepEqual([streams.log, streams.warn.length, streams.error.length], [[], 1, 1]);
 });
 
 // The additive lines of src/index.js: the scale server listens and keeps answering while the agent

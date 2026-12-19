@@ -93,10 +93,11 @@ for (const [name, options] of [
 });
 
 test('D20: a poll gives a shared serial to production first, then to training', async t => {
-  const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), train: work(trainId) });
-  assert.deepEqual(await agent.poll(), ['simulated', 'simulated']);
+  const once = job => ({ ...job, claim: [job.claim, { status: 204 }] });
+  const { agent, routes, adapter } = await setup(t)({ prod: once(work(printerId)), train: once(work(trainId)) });
+  assert.deepEqual(await agent.poll(), ['simulated', 'simulated', 'empty', 'empty']);
   assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack',
-    'train:claim', 'train:start', 'train:renew', 'train:ack']);
+    'train:claim', 'train:start', 'train:renew', 'train:ack', 'prod:claim', 'train:claim']);
   assert.equal(adapter.sendCount(), 2);
 });
 
@@ -149,17 +150,18 @@ for (const [name, registeredBefore, expected] of [['physical training', false, '
     const initial = await open({ production: null, physical: true, train: { ...train, ack: { lost: true } } });
     assert.equal(await initial.agent.processOne('training', trainId), 'pending');
     assert.equal(initial.adapter.sendCount(), 1);
-    const next = await open({ train, prod: work(printerId), physical: true, sequence: 2,
+    const prod = work(printerId);
+    const next = await open({ train, prod: { ...prod, claim: [prod.claim, { status: 204 }] }, physical: true, sequence: 2,
       productionSequence: registeredBefore ? 2 : 1 });
     assert.equal(await next.agent.processOne('production', printerId), expected);
     if (expected === 'blocked') {
-      await next.agent.poll(); // production still waits; training reconciles
-      assert.deepEqual(next.routes(), ['train:ack']);
+      // Training reconciles first; its ended receipt hands the serial to production at once (D3).
       await next.agent.poll();
+      assert.deepEqual(next.routes().slice(0, 5), ['train:ack', 'prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
     } else assert.equal(await next.agent.processOne('training', trainId), 'simulated');
     assert.ok(next.routes().includes('train:ack'));
     assert.deepEqual(next.routes().filter(route => route.startsWith('prod:')),
-      ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack']);
+      ['prod:claim', 'prod:start', 'prod:renew', 'prod:ack', ...expected === 'blocked' ? ['prod:claim'] : []]);
     assert.equal(next.adapter.sendCount(), 1);
   });
 }
@@ -823,6 +825,84 @@ test('two printers with overlapping 20 s attempts keep heartbeat gaps within 25 
   t.diagnostic(`heartbeat gaps ${gaps}`);
   assert.ok(Math.max(...gaps) <= 25000, `heartbeat gaps ${gaps}`);
   assert.ok(adapter.sendCount() >= 4, `sends ${adapter.sendCount()}`);
+});
+
+// D3 (T9b): a queue of `count` jobs for one printer, then an empty queue.
+function queue(id, count, claim = {}) {
+  const jobs = Array.from({ length: count }, () => work(id));
+  const routes = { [`claim:${id}`]: [...jobs.map(job => ({ ...job.claim, ...claim })), { status: 204 }] };
+  for (const job of jobs) for (const route of ['start', 'renew', 'ack']) routes[`${job.claim.body.id}/${route}`] = job[route];
+  return routes;
+}
+
+// D3 (T9b): after an ack the printer claims its next job at once, until a 204,
+// instead of one job per 15 s poll (10 boxes took 2.5 min).
+test('D3: ten queued jobs on one printer are all sent right after start, well under one 15 s poll', async t => {
+  const open = setup(t);
+  const started = performance.now();
+  const { agent, adapter, routes } = await open({ trainees: null, prod: queue(printerId, 10), start: true });
+  try {
+    assert.equal(adapter.sendCount(), 10);
+    assert.ok(performance.now() - started < 5000, `took ${performance.now() - started} ms`);
+    assert.equal(routes().filter(route => route === 'prod:claim').length, 11, 'drained until the 204');
+  } finally { assert.equal(await agent.stop(), true); }
+});
+
+// D3 + D20: while training drains, production is asked first before each next
+// training job.
+test('D3: a production job queued while training drains goes before the next training job', async t => {
+  const prodJob = work(printerId);
+  const prod = { [`claim:${printerId}`]: [{ status: 204 }, prodJob.claim, { status: 204 }] };
+  for (const route of ['start', 'renew', 'ack']) prod[`${prodJob.claim.body.id}/${route}`] = prodJob[route];
+  const { agent, adapter, routes } = await setup(t)({ prod, train: queue(trainId, 2), start: true });
+  try {
+    assert.equal(adapter.sendCount(), 3);
+    const order = routes().filter(route => route.endsWith(':ack') || route.endsWith(':claim'));
+    assert.deepEqual(order, ['prod:claim', 'train:claim', 'train:ack', 'prod:claim', 'prod:ack', 'train:claim',
+      'train:ack', 'prod:claim', 'train:claim']);
+  } finally { assert.equal(await agent.stop(), true); }
+});
+
+// D3: only a finished job (ack, or a fail answered failed) drains; a proven
+// non-send answered `queued` requeues the same job, so no immediate re-claim.
+test('D3: a pre-send fail answered queued waits for the next poll', async t => {
+  const [one, two] = [work(printerId), work(printerId)];
+  const prod = { [`claim:${printerId}`]: [one.claim, two.claim, { status: 204 }], fail: one.fail };
+  for (const job of [one, two]) for (const route of ['start', 'renew']) prod[`${job.claim.body.id}/${route}`] = job[route];
+  const { agent, adapter, routes } = await setup(t)({ trainees: null, faults: ['preSend'], prod, start: true });
+  try {
+    assert.equal(adapter.sendCount(), 1);
+    assert.equal(routes().filter(route => route === 'prod:claim').length, 1);
+  } finally { assert.equal(await agent.stop(), true); }
+});
+
+// D3 + X5: two printers with jobs always queued (2 s per claim reply). Draining
+// yields to a due cycle (a deferred cycle admits no new attempt), so the heartbeat
+// waits for the attempts in flight only.
+test('D3: continuous jobs on two printers drain and keep heartbeat gaps within 25 s', async t => {
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  const prod = { ...queue(printerId, 200, { delay: 2000 }), ...queue(secondId, 200, { delay: 3000 }),
+    discover: Array.from({ length: 40 }, (_, i) => ({ body: { sessionGeneration: 1, sequence: i + 1,
+      devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }, { nativeId: 'sim:2', printerId: secondId, bindingGeneration: 1 }] } })) };
+  const { agent, adapter } = await setup(t)({ devices: [first, second], production: [printerId, secondId], trainees: null, prod });
+  const clock = virtualTimers(t, flush);
+  const beats = [0];
+  const json = Response.json;
+  t.mock.method(Response, 'json', (body, init) => {
+    if (body.lastHeartbeatAt) beats.push(clock.now());
+    return json(body, init);
+  });
+  agent.start();
+  await flush();
+  await clock.advance(120000);
+  const gaps = [...beats.slice(1), clock.now()].map((at, i) => at - beats[i]);
+  const stopped = agent.stop();
+  await clock.advance(30000);
+  await stopped;
+  t.diagnostic(`heartbeat gaps ${gaps}; sends ${adapter.sendCount()}`);
+  assert.ok(Math.max(...gaps) <= 25000, `heartbeat gaps ${gaps}`);
+  // One job per printer per 15 s poll would be at most 18 in 120 s.
+  assert.ok(adapter.sendCount() >= 40, `sends ${adapter.sendCount()}`);
 });
 
 // A-018.6: structured events, never a payload, token or credential.
