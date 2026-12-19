@@ -480,6 +480,8 @@ $HealthSamples = 20
 # Bounded retries: moving or opening a folder others may hold, and waiting for the SCM to finish a removal.
 $MoveAttempts = 5
 $RemovalAttempts = 10
+# Set by Stop-Disabled; read by Resolve-PendingMigration (44 vs 42). Initialised so no path reads an unset value.
+$script:DisableFailed = $false
 function Stop-Lifecycle([int]$Code, [string]$Detail) {
     Write-LifecycleLog "LC$Code $Detail"
     throw "LC$Code"

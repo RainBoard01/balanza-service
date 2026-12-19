@@ -4,6 +4,9 @@ $source = Get-Content -Raw -LiteralPath "$PSScriptRoot\..\build\service-lifecycl
 $body = [regex]::Match($source, '(?s)# Begin lifecycle decisions(.*?)# End lifecycle decisions').Groups[1].Value
 if (!$body -or $body -match 'Get-Service|\.exe" @|HKLM:|& |Start-Process') { throw 'Unsafe test boundary' }
 . ([scriptblock]::Create($body))
+# Initialised with the constants, before any path can read it (RDD suggestion, AG-04e).
+$initial = Get-Variable -Name DisableFailed -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+if ($initial -isnot [bool] -or $initial) { throw "DisableFailed not initialised: [$initial]" }
 
 $artifacts = Get-Content -Raw -LiteralPath "$PSScriptRoot\..\build\verify-artifacts.ps1"
 $decisions = [regex]::Match($artifacts, '(?s)# Begin artifact decisions(.*?)# End artifact decisions').Groups[1].Value

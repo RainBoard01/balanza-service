@@ -1,0 +1,51 @@
+# Soporte del instalador de Balanza Service (una página)
+
+Para quien atiende una estación. Detalle técnico: `docs/installer-upgrade.md`. Todo lo que sigue lo hace un **administrador** del equipo; los operarios usan cuentas estándar.
+
+**Antes de empezar.** Anota el código y la última línea `LC<código> …` que mostró el instalador. Revisa `%ProgramData%\BalanzaService-backup\intent.txt` si existe: línea 1 = id (`<guid>`), línea 2 = carpeta, línea 4 = fase (`pending`, `healthy` o `committed`). No borres nada de `%ProgramData%\BalanzaService-backup`.
+
+## Código 35: la carpeta está en uso
+
+No se cambió nada y el servicio sigue en ejecución.
+
+1. Cierra el Explorador de archivos, los símbolos del sistema (`cmd`, PowerShell) y los editores abiertos dentro de `C:\BalanzaService` en **todas** las sesiones del equipo.
+2. Si no sabes qué la usa, reinicia el equipo.
+3. Vuelve a ejecutar el instalador. Si se repite el 35 tras reiniciar, otro programa (antivirus, respaldo) tiene la carpeta abierta: escala el caso.
+
+## Código 42: no se pudo deshacer y el inicio quedó deshabilitado
+
+El servicio **sigue en ejecución**, pero no arrancará tras un reinicio (inicio `Disabled`). No reinicies el equipo hasta terminar.
+
+1. Abre una consola como administrador y anota qué hay: `dir C:\BalanzaService*` (verás `C:\BalanzaService`, `C:\BalanzaService.old-<guid>` y quizá `C:\BalanzaService.new-<guid>`).
+2. La instalación original es la `.old-<guid>` cuyo `<guid>` coincide con la línea 1 de `intent.txt`. No entres ni borres ninguna carpeta todavía.
+3. Detén el servicio: `sc stop BalanzaService`.
+4. Si `C:\BalanzaService` no es la original, renómbrala a un lado (por ejemplo `ren C:\BalanzaService BalanzaService.revisar`) y cierra lo que la tenga abierta (punto 1 del código 35).
+5. Vuelve a ejecutar el instalador: deshace la migración pendiente desde `intent.txt`, reactiva el inicio y migra de nuevo.
+
+## Código 44: igual que 42, pero el inicio NO se pudo deshabilitar
+
+El servicio corre desde una carpeta no verificada. **Actúa de inmediato:**
+
+1. `sc stop BalanzaService`
+2. `sc config BalanzaService start= disabled` (o en `services.msc`: Tipo de inicio «Deshabilitado»).
+3. Sigue los pasos 1, 2, 4 y 5 del código 42.
+
+## Borrar una carpeta `.old-<guid>` sin riesgo
+
+El instalador nunca la borra: guarda la instalación anterior (con permisos inseguros) y los logs viejos.
+
+1. Confirma que la actualización funciona: el servicio está en ejecución y la balanza lee peso en la aplicación.
+2. Confirma que no se necesita para deshacer: `intent.txt` no existe, o su línea 4 es `committed`, o su línea 1 **no** es ese `<guid>`. Si dice `pending` o `healthy` con ese `<guid>`, **no la borres**: ejecuta antes el instalador otra vez.
+3. Reinicia el equipo (ningún proceso debe tener archivos abiertos en ella).
+4. Busca enlaces dentro: `dir /AL /S "C:\BalanzaService.old-<guid>"`. Por cada `<JUNCTION>` o `<SYMLINKD>` que aparezca, quita solo el enlace con `rmdir "<ruta del enlace>"` (sin `/S`). Por cada `<SYMLINK>` (archivo), `del "<ruta del enlace>"`. Repite el `dir /AL /S` hasta que no muestre nada.
+5. Borra la carpeta: `rmdir /S /Q "C:\BalanzaService.old-<guid>"`. Nunca uses `Remove-Item -Recurse` de PowerShell 5.1 (puede seguir junctions).
+6. Una carpeta `.new-<guid>` no es nuestra: revísala antes de borrarla con el mismo procedimiento.
+
+## «Configurar» y «Reiniciar Servicio»
+
+Los dos accesos directos piden permiso de administrador (UAC): un administrador escribe su clave en la ventana de Windows.
+
+- «No se obtuvo el permiso de administrador…» (código 3): se canceló la ventana o la cuenta no es de administrador. No se hizo nada.
+- «service-lifecycle.ps1 no coincide con el original instalado…» (código 2): el ayudante no coincide con `lanzador-manifiesto.txt` (archivo cambiado, o actualización revertida con los códigos 29, 30 o 40). No lo ejecutes a mano: reinstala Balanza Service.
+- «No se pudo reiniciar BalanzaService (código N)»: N es un código del instalador; 20 o 21 indican una carpeta que dejó de ser segura (reinstala).
+- Después de editar `config.json` con «Configurar», usa «Reiniciar Servicio» para aplicar los cambios.

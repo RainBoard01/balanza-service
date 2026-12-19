@@ -21,9 +21,9 @@ test('lifecycle helper is extractable by Inno and the installed copy remains', (
 	assert.equal(entries.filter(line => line.includes('DestDir: "{app}"') && !line.includes('dontcopy')).length, 1);
 });
 
-test('existing AppId and Start-menu shortcut are pre-existing and unchanged', () => {
+test('existing AppId is unchanged; the «Configurar» shortcut keeps its name and now runs the launcher (U1c)', () => {
 	assert.match(iss, /AppId=\{\{B4L4NZ4-S3RV-D1PR-0M4R-000000000001\}\r?\n/);
-	assert.ok(iss.includes('Name: "{group}\\Configurar {#MyAppName}"; Filename: "{app}\\app\\config.json"'));
+	assert.ok(iss.includes('Name: "{group}\\Configurar {#MyAppName}"; Filename: "{sys}\\WindowsPowerShell\\v1.0\\powershell.exe"'));
 	const doc = fs.readFileSync(path.join(__dirname, '../docs/installer-upgrade.md'), 'utf8');
 	for (const text of ['AppId', 'Configurar', 'e5b848d', '14/14', 'v1.1.0', 'pendiente', 'SHA completos']) assert.ok(doc.includes(text), text);
 });
@@ -230,8 +230,8 @@ test('local and CI installers use the same tracked lifecycle and restart scripts
 
 test('manual restart accepts stopped, rejects errors and verifies running', () => {
 	const cmd = read('reiniciar-servicio.cmd');
-	assert.match(cmd, /service-lifecycle\.ps1" -Phase Restart -Root "%~dp0\."/);
-	assert.match(cmd, /if not "%errorlevel%"=="0"[\s\S]+exit \/b 1[\s\S]+echo Servicio reiniciado/i);
+	// U1c: the script runs the launcher, which verifies the helper hash and elevates (tests/launcher-elevation.test.*).
+	assert.match(cmd, /lanzador\.ps1" -Accion Reiniciar\r?\nexit \/b %errorlevel%/);
 	assert.match(lifecycle, /'Restart'[\s\S]+Stop-RegisteredService[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running/);
 	assert.match(lifecycle, /'Running','Paused'[\s\S]+'Stopped','StopPending'/);
 });
