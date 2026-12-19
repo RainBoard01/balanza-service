@@ -66,9 +66,12 @@ test('windows store: invalid JSON, more than one value and a failed process have
 
 // D7 (T9b): profile-store.ps1 exits 3 when %ProgramData%\\TrazamarAgent is missing and 4 when it is unsafe.
 test('windows store: a missing or unsafe agent folder has its own code; other exits stay unavailable', async t => {
-  const { store } = fakeStore(t, { journal: { exit: 3 }, identity: { exit: 4 }, read: { exit: 2 }, take: { exit: 1 } });
+  const { store } = fakeStore(t, { journal: { exit: 3 }, identity: { exit: 4 }, read: { exit: 2 }, take: { exit: 1 },
+    write: { exit: 5 } });
   await assert.rejects(store.journal(), { code: 'STORE_MISSING' });
   await assert.rejects(store.identity(), { code: 'STORE_UNSAFE' });
+  // Residual JD-A-106: exit 5, the folder could not be checked (retried, never «rename the folder»).
+  await assert.rejects(store.write('production', {}), { code: 'STORE_UNCHECKED' });
   await assert.rejects(store.read('production'), { code: 'STORE_UNAVAILABLE' });
   await assert.rejects(store.take('production'), { code: 'STORE_UNAVAILABLE' });
 });

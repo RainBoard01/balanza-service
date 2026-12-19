@@ -18,7 +18,8 @@ $ErrorActionPreference = 'Stop'
 # Link (T8b): 50 cancelled or not 8 digits, 51 agent not enabled or no origin for that profile, 52 a delivery is already
 # pending, 53 agent folder missing or not safe, 54 delivery not written, 55 a stored session not confirmed revoked; after the
 # delivery, the codes of Restart, then the agent's result (F6b): 0 linked, 56 code wrong or expired, 57 installation still
-# linked in that Trazamar, 58 open jobs of the profile's previous server, 59 not confirmed within 60 s.
+# linked in that Trazamar, 58 open jobs of the profile's previous server, 59 no result within 60 s; JD-A-206, the delivered
+# code was used up: 60 backend unreachable, 61 server error or rate limit, 62 agent store error, 63 delivery unreadable.
 # Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
@@ -543,6 +544,8 @@ $BackupSddl = 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $StopWindowMs = 20000
 # F6b: after the restart the Link phase waits this many one-second reads for the agent's result.
 $LinkWaitSeconds = 60
+# JD-A-206: the Link phase code of each definite agent failure (`failed` result reasons, Wait-LinkResult).
+$LinkFailures = @{ openRecords = 58; unreachable = 60; http = 61; response = 61; store = 62; inbox = 63 }
 $AgentSids = @('S-1-5-18', $AdminSid)
 # After Confirm-Running the service must stay Running for this many one-second samples with the same
 # child process; a configured loopback port must accept at least once within that window.
@@ -916,7 +919,8 @@ function Invoke-Link($Root) {
     return @{ Env = $profileName; Delivery = $delivery }
 }
 # F6b (V2): after the restart, the agent's own result for this delivery: 0 linked, 56 code refused (wrong or expired),
-# 57 installation still linked, 58 open jobs of the previous server, 59 anything else or nothing within the wait.
+# 57 installation still linked, 58 open jobs of the previous server; JD-A-206: 60-63 the other definite failures by cause
+# (index.js exchange/linkResult reasons); 59 only when no result this helper knows arrived within the wait.
 function Wait-LinkResult($Link) {
     Show-LinkWait
     for ($i = 0; $i -lt $LinkWaitSeconds; $i++) {
@@ -925,15 +929,16 @@ function Wait-LinkResult($Link) {
         if (!$result -or [string]$result.delivery -cne $Link.Delivery) { continue }
         $status = [string]$result.status
         $reason = [string]$result.reason
-        if ($status -cnotmatch '^[A-Za-z]{1,40}\z' -or $reason -cnotmatch '^[A-Za-z]{1,40}\z') { break }
-        Write-LifecycleLog "LINK $($Link.Env) $status $reason"
-        switch -CaseSensitive ($status) {
-            'linked' { return 0 }
-            'rejected' { return 56 }
-            'alreadyLinked' { return 57 }
-            'failed' { if ($reason -ceq 'openRecords') { return 58 } }
+        if ($status -cnotmatch '^[A-Za-z]{1,40}\z' -or $reason -cnotmatch '^[A-Za-z]{1,40}\z') { continue }
+        $code = switch -CaseSensitive ($status) {
+            'linked' { 0 }
+            'rejected' { 56 }
+            'alreadyLinked' { 57 }
+            'failed' { if ($LinkFailures.Keys -ccontains $reason) { $LinkFailures[$reason] } }
         }
-        return 59
+        if ($null -eq $code) { continue }
+        Write-LifecycleLog "LINK $($Link.Env) $status $reason"
+        return $code
     }
     Write-LifecycleLog "LINK $($Link.Env) not confirmed"
     return 59

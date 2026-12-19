@@ -3,7 +3,7 @@
 # the SHA-256 of the project file that would run elevated against lanzador-manifiesto.txt, written by the
 # installer into the same root. The launcher itself never runs elevated: only the verified helper or the system
 # Notepad do. Exit codes: 0 done, 2 refused (file, manifest or folder), 3 no administrator permission,
-# otherwise the code of service-lifecycle.ps1 -Phase Restart or -Phase Link (50-59 there, docs/soporte-instalador.md).
+# otherwise the code of service-lifecycle.ps1 -Phase Restart or -Phase Link (50-63 there, docs/soporte-instalador.md).
 param([ValidateSet('Configurar','Reiniciar','Vincular')][string]$Accion)
 $ErrorActionPreference = 'Stop'
 
@@ -103,7 +103,11 @@ function Get-LinkText($Code) {
         56 { 'No se vinculo: el codigo esta mal escrito o ya vencio. Pide un codigo nuevo en Trazamar y vuelve a intentarlo. El equipo sigue como estaba.' }
         57 { 'No se vinculo: este equipo todavia esta vinculado en ese Trazamar. Revocalo alli primero (Agentes), pide un codigo nuevo y vuelve a intentarlo. El equipo sigue como estaba.' }
         58 { 'No se vinculo: quedan trabajos de impresion sin resolver del servidor anterior de este perfil. Vuelve a poner ese servidor con Configurar, resuelvelos en ese Trazamar y repite (soporte: Cambiar el servidor de un perfil).' }
-        59 { 'No se pudo confirmar el vinculo en 60 segundos. Revisa las lineas [agente] de logs\service.log y el estado del equipo en Trazamar.' }
+        59 { 'No se pudo confirmar el vinculo en 60 segundos: el agente no respondio. Revisa las lineas [agente] de logs\service.log y el estado del equipo en Trazamar.' }
+        60 { 'No se vinculo: el agente no pudo comunicarse con ese Trazamar (sin red, direccion equivocada o servidor caido). El codigo entregado ya se uso: revisa la conexion y vuelve a entregarlo con Vincular (pide uno nuevo en Trazamar si vencio). El equipo sigue como estaba.' }
+        61 { 'No se vinculo: ese Trazamar respondio con un error o pidio esperar por demasiados intentos. El codigo entregado ya se uso: espera unos minutos y vuelve a entregarlo con Vincular (pide uno nuevo en Trazamar si vencio). El equipo sigue como estaba.' }
+        62 { 'No se vinculo: el agente no pudo guardar en la carpeta protegida %ProgramData%\TrazamarAgent. El codigo entregado ya se uso: usa Reiniciar Servicio y vuelve a entregarlo con Vincular (pide uno nuevo en Trazamar si vencio; si Trazamar ya muestra el equipo vinculado, revocalo alli primero).' }
+        63 { 'No se vinculo: el agente no pudo leer el codigo entregado (no coincide con la direccion configurada para ese perfil). El codigo entregado ya se uso: revisa la direccion con Configurar y vuelve a entregarlo con Vincular (pide uno nuevo en Trazamar si vencio). El equipo sigue como estaba.' }
         default { "No se pudo vincular o reiniciar BalanzaService (codigo $Code). Muestra este codigo a un administrador." }
     }
 }

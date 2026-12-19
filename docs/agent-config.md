@@ -73,16 +73,39 @@ pertenecen a ese backend: solo él puede resolverlos.
 1. Antes de cambiar: con el servidor anterior todavía configurado, resuelve en
    ese Trazamar los trabajos inciertos de esta PC y espera a que el agente los
    libere (`journal.release` en `logs\service.log`, unos 20 s).
-2. Cambia `origins` con «Configurar» y usa «Reiniciar Servicio».
-3. «Vincular» con un código del servidor nuevo. El agente lo acepta solo si el
+2. Si esta PC ya está vinculada en el Trazamar de destino (pasar un origen de
+   `training` a `production` o al revés es el mismo servidor), revócala allí
+   (Agentes) **antes** de pedir el código: si no, el registro responde 409
+   (`alreadyLinked`, código 57). Para un servidor nuevo no hace falta.
+3. Cambia `origins` con «Configurar» y usa «Reiniciar Servicio».
+4. «Vincular» con un código del servidor nuevo. El agente lo acepta solo si el
    diario no tiene registros abiertos del origen anterior de ese perfil (ni de
-   otro perfil con el origen nuevo): entonces archiva el perfil anterior
-   (`<perfil>.dpapi.archived-<fecha UTC>` en `%ProgramData%\TrazamarAgent`, nunca
-   se borra) y se registra. Si quedan registros abiertos, rechaza el código sin
-   enviarlo (resultado `failed`/`openRecords`, código 58 del lanzador): vuelve a
-   poner el servidor anterior, resuélvelos (paso 1) y repite (el mismo código
-   sirve mientras no venza).
-4. Revoca la PC en el Trazamar anterior si ya no la usará.
+   otro perfil con el origen nuevo); si quedan, lo consume sin enviarlo
+   (`failed`/`openRecords`, código 58): vuelve a poner el servidor anterior,
+   resuélvelos (paso 1) y entrega otro código. Si no quedan, lo canjea **sin
+   tocar nada**: con 401/403, 409, 429, sin respuesta o una respuesta inválida
+   el perfil anterior, su credencial y el diario siguen como estaban (volver al
+   servidor anterior con «Configurar» lo deja funcionando sin código; la
+   credencial anterior nunca se manda al origen nuevo). Solo con 201 y una
+   sesión válida: el diario pasa el perfil al origen nuevo (`rebind`, que vuelve
+   a exigir que no haya registros abiertos), archiva el perfil anterior
+   (`<perfil>.dpapi.archived-<fecha UTC>` en `%ProgramData%\TrazamarAgent`,
+   nunca se borra) y guarda la credencial nueva.
+5. Revoca la PC en el Trazamar anterior si ya no la usará (en el caso del paso
+   2 ya está hecho).
+
+Cortes entre el 201 y la credencial guardada (F7 R1; la sesión nueva queda en
+el servidor, sin copia en la PC; el resultado es `failed`/`store`, código 62,
+si el agente sigue vivo):
+
+- antes del `rebind`: nada cambió en la PC; el perfil sigue `originChanged`;
+- tras el `rebind`, antes de archivar: el perfil guardado sigue con el origen
+  anterior y queda `originChanged` (también si vuelves al servidor anterior);
+- tras archivar, antes de guardar: el perfil queda `unlinked`.
+
+En los tres casos: revoca la PC en el Trazamar nuevo (la sesión huérfana daría
+409) y entrega otro código; el agente rehace los pasos que falten. Nada se
+envía con una credencial de otro origen y nada se borra.
 
 ## Barrera de entorno (L58-2, falla cerrada)
 
@@ -198,7 +221,8 @@ cambia en el servicio y la lectura de la balanza no se toca (D01).
 - Si la creación falla (`[agente] agent.failed reason=<motivo>`: `folderMissing`
   falta `%ProgramData%\TrazamarAgent`, `folderUnsafe` esa carpeta o su
   `journal` no tienen los permisos seguros, `folderUnchecked` no se pudieron
-  comprobar esos permisos, `journalBusy` otro dueño vivo, proceso o hilo, tiene
+  comprobar esos permisos (también `profile-store.ps1` salida 5: una excepción
+  que no es un veredicto de la guarda), `journalBusy` otro dueño vivo, proceso o hilo, tiene
   el diario abierto (un dueño muerto nunca da este motivo), `create` cualquier
   otra causa) o el hilo
   termina solo, se registra (nunca el texto del error) y se vuelve a crear a

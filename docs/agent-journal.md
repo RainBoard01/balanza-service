@@ -200,7 +200,8 @@ Capacitación (S2, A-017, A-029): **la capacitación es simulada salvo que se pi
 lo contrario y se pueda**. Es física solo si `createAgent({ trainingPhysicalEnabled })`
 recibe exactamente `true` (refleja `TRAINING_PHYSICAL_ENABLED`, apagado) **y** la
 instalación no tiene perfil de producción configurado ni registrado nunca en
-este diario; el planificador lo deriva en cada intento y no hay otra forma de
+este diario (F7 R3: un `rebind` marca `production` en el diario antes de quitar o mover
+perfiles y nada lo borra; mientras el perfil sigue presente cuenta igual); el planificador lo deriva en cada intento y no hay otra forma de
 pedirlo, así que olvidar el interruptor nunca manda capacitación a una
 impresora de producción. La simulada corre en cualquier PC, también con perfil
 de producción y sobre una serie compartida, y nunca toca el adaptador físico.

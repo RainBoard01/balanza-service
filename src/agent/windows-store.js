@@ -20,8 +20,9 @@ const encoded = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-Encoded
 // for a missing profile or inbox). Anything else fails closed with a code the
 // agent logs (index.js `agent.state` reason=store); stdout itself is never logged.
 const failure = (message, code) => Object.assign(Error(message), { code });
-// D7 (T9b): exit 3, %ProgramData%\TrazamarAgent is missing; exit 4, it is unsafe.
-const exits = new Map([[3, 'STORE_MISSING'], [4, 'STORE_UNSAFE']]);
+// D7 (T9b): exit 3, %ProgramData%\TrazamarAgent is missing; exit 4, it is unsafe;
+// exit 5 (residual JD-A-106), its permissions could not be checked.
+const exits = new Map([[3, 'STORE_MISSING'], [4, 'STORE_UNSAFE'], [5, 'STORE_UNCHECKED']]);
 
 async function invoke(operation, env, value) {
   if (process.platform !== 'win32') throw failure('Service storage unavailable', 'STORE_UNAVAILABLE');

@@ -265,7 +265,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       });
       const installationId = await identity;
       if (!uuid(installationId)) return outcome('blocked', 'identity');
-      let saved = await store.read(env);
+      const saved = await store.read(env);
       if (saved && (saved.installationId !== installationId || saved.env !== env)) {
         journal?.quarantine(env);
         return outcome('blocked', 'profileMismatch');
@@ -279,6 +279,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       if (moved && pending == null) return outcome('blocked', 'originChanged');
       const marker = { env, origin, installationId };
       profile = marker;
+      // The old origin's credential is never sent to the new origin.
       let registration = moved ? undefined : saved?.registration;
       let fresh = false;
       if (pending != null) {
@@ -288,24 +289,15 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           await settle('failed', 'inbox');
           return outcome('blocked', 'inbox');
         }
-        if (moved) {
-          if (journal?.open(env, origin)) {
-            await settle('failed', 'openRecords');
-            return outcome('blocked', 'originChanged');
-          }
-          try {
-            journal?.rebind(env, origin);
-            if (saved) await store.archive(env);
-          } catch (error) {
-            await settle('failed', 'store', { errorCode: storeCode(error) });
-            return storeFailure(error);
-          }
-          saved = undefined;
+        if (moved && journal?.open(env, origin)) {
+          await settle('failed', 'openRecords');
+          return outcome('blocked', 'originChanged');
         }
-        // V2 (JD-B-104, JD-A-107): until a valid 201 the stored profile and the journal stay as they
-        // are. Only a profile without one gets the recovery mark (relink after a lost exchange).
+        // V2 (JD-B-104, JD-A-107), F7 R1 (JD-B-201): until a valid 201 the stored profile and the journal
+        // binding stay as they are. Only an unmoved profile without one gets the recovery mark (relink after
+        // a lost exchange); a moved one stays originChanged until a new code, mark or not.
         try {
-          if (!saved) await store.write(env, marker);
+          if (!saved && !moved) await store.write(env, marker);
         } catch (error) {
           await settle('failed', 'store', { errorCode: storeCode(error) });
           return storeFailure(error);
@@ -313,6 +305,14 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         const answer = await exchange(installationId, pending.code);
         if (answer.registration) {
           try {
+            // F7 R1: only now the profile moves: the journal binding first (rebind checks the open records
+            // again), then the old profile is archived (never deleted), then the new credential is stored.
+            // A crash in between leaves originChanged (bound, old profile) or unlinked (archived): a new
+            // code recovers (docs/agent-config.md «Cambiar el servidor de un perfil»).
+            if (moved) {
+              journal?.rebind(env, origin);
+              if (saved) await store.archive(env);
+            }
             // A new session: the old one's records follow the relink rule.
             journal?.quarantine(env);
             await store.write(env, { ...marker, registration: answer.registration });
@@ -328,7 +328,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         } else {
           const data = answer.http && { http: answer.http };
           await settle(answer.status, answer.reason, data);
-          if (!validSession(registration)) return outcome('relink', 'register', data);
+          if (!validSession(registration)) return moved ? outcome('blocked', 'originChanged', data) : outcome('relink', 'register', data);
         }
       }
       if (!fresh && saved?.sequence !== undefined) {

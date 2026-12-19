@@ -346,13 +346,16 @@ function openJournal({ directory, key, platform = process.platform, durable = pl
     rebind(env, origin) {
       check();
       if (open(env, origin)) throw Error('Registros abiertos de otro origen.');
+      // F7 R3 (JD-B-203): `production` is sticky; dropping or moving a profile never makes this PC production-free.
+      if (state.profiles.production) state.production = true;
       for (const [name, prior] of Object.entries(state.profiles)) {
         if (name !== env && prior.origin === origin) delete state.profiles[name];
       }
       state.profiles[env] = { env, origin, installationId: state.installationId };
       commit();
     },
-    hasProduction() { check(); return !!state.profiles.production; },
+    // A-029: a production profile was ever configured here (the sticky fact, or a journal written before it).
+    hasProduction() { check(); return state.production === true || !!state.profiles.production; },
     // Z1 (D20): a simulated training record never touched the printer, so it
     // never holds the physical serial against production.
     reserved(serial, env, printerId) {

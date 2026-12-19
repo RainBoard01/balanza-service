@@ -28,11 +28,15 @@ function Execute($request) {
         'write:training' { return $true }
         'identity:missing' { throw 'root missing' }
         'identity:unsafe' { throw 'root unsafe' }
+        'identity:unchecked' { throw 'root unchecked' }
         default { throw 'operation' }
     }
 }
 '@
 $script = $source.Substring(0, $main) + "`n" + $stub + $source.Substring($main)
+# Compacted like windows-store.js `compact` (comment-only lines dropped, indentation trimmed): the uncompacted script
+# no longer fits a command line.
+$script = (($script -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_.TrimStart() }) -join "`n"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
 
 # The agent's invocation (windows-store.js): system powershell.exe, encoded script, one JSON request on stdin.
@@ -82,12 +86,13 @@ Assert-True ($run.Code -eq 1 -and $run.Bytes.Length -eq 0) "failure exit $($run.
 Write-Output 'PASS a failure exits 1 with empty stdout'
 
 # D7 (T9b): a missing agent folder exits 3 and an unsafe one 4, with nothing on stdout (STORE_MISSING, STORE_UNSAFE).
-foreach ($pair in @(@('missing', 3), @('unsafe', 4))) {
+# Residual JD-A-106: a root that could not be checked exits 5 (STORE_UNCHECKED), never 4.
+foreach ($pair in @(@('missing', 3), @('unsafe', 4), @('unchecked', 5))) {
     $run = Invoke-Store 'identity' $pair[0]
     Assert-True ($run.Code -eq $pair[1] -and $run.Bytes.Length -eq 0) "$($pair[0]) exit $($run.Code) stdout [$($run.Text)]"
 }
 # The real root lookup of Execute on a missing path, a file and a folder Assert-Private refuses (inherited DACL).
-$lookup = [regex]::Match($source, "(?ms)^    # D7 \(T9b\).*?catch \{ throw 'root unsafe' \}").Value
+$lookup = [regex]::Match($source, "(?ms)^    # D7 \(T9b\).*?throw 'root unchecked' \}").Value
 $private = [regex]::Match($source, '(?ms)^function Assert-Private\(.*?^\}').Value
 Assert-True ($lookup -and $private) 'root lookup not found'
 . ([scriptblock]::Create($private))
@@ -102,8 +107,12 @@ try {
         try { & $check $pair[0]; $got = 'none' } catch { $got = "$_" }
         Assert-True ($got -ceq $pair[1]) "root lookup of $($pair[0]): [$got]"
     }
+    # An exception that is not one of the guard's verdicts (here access denied while reading the ACL) is «not checked».
+    function Assert-Private($item) { throw [UnauthorizedAccessException]::new('denied') }
+    try { & $check $base; $got = 'none' } catch { $got = "$_" }
+    Assert-True ($got -ceq 'root unchecked') "root lookup with an unexpected exception: [$got]"
 } finally { Remove-Item -LiteralPath $base -Recurse -Force }
-Write-Output 'PASS a missing agent folder exits 3, an unsafe one 4'
+Write-Output 'PASS a missing agent folder exits 3, an unsafe one 4, one that could not be checked 5'
 
 # The serializer alone, for the values 5.1 mishandles: $null, empty and single-element arrays stay one value.
 $helper = [regex]::Match($source, '(?ms)^function ConvertTo-StoreJson\(.*?^\}').Value

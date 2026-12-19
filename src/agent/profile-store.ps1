@@ -125,7 +125,7 @@ function Assert-FixedVolume($drive) {
 }
 
 # T9a: the contract with windows-store.js is exit 0 and exactly one JSON value on stdout (any failure: exit 1, nothing;
-# D7: exit 3 or 4 for a missing or unsafe agent folder, nothing).
+# D7: exit 3 or 4 for a missing or unsafe agent folder, 5 if it could not be checked, nothing).
 # Windows PowerShell 5.1 writes nothing for ConvertTo-Json -InputObject $null, so a missing profile or inbox is the
 # literal null. -InputObject, never the pipeline: an empty or single-element array stays one value.
 function ConvertTo-StoreJson($value) {
@@ -140,12 +140,13 @@ function Execute($request) {
     Assert-FixedVolume ([IO.DriveInfo]::new($parent.Root.FullName))
     $root = Join-Path $parent.FullName 'TrazamarAgent'
     # D7 (T9b): a missing (exit 3) or unsafe (exit 4) agent folder has its own exit code for the agent's log.
+    # Residual JD-A-106: exit 4 only for the guard's own verdicts; any other exception could not check it (exit 5).
     try { $directory = Get-Item -LiteralPath $root -Force }
     catch [System.Management.Automation.ItemNotFoundException] { throw 'root missing' }
     try {
         if (!$directory.PSIsContainer) { throw 'directory' }
         Assert-Private $directory
-    } catch { throw 'root unsafe' }
+    } catch { if ("$_" -cin 'directory', 'link', 'owner', 'acl', 'inheritance') { throw 'root unsafe' }; throw 'root unchecked' }
     if ($request.operation -eq 'journal') {
         # Created inside the private root, so it inherits its protected DACL;
         # Node checks the directory ACL again right before opening it.
@@ -209,5 +210,6 @@ try {
 } catch {
     if ("$_" -eq 'root missing') { exit 3 }
     if ("$_" -eq 'root unsafe') { exit 4 }
+    if ("$_" -eq 'root unchecked') { exit 5 }
     exit 1
 }

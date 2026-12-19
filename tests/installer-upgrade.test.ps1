@@ -472,15 +472,17 @@ Reset-State; $code = 1060; Check Link 23 ''
 Reset-State; $tree = $safeTree; $fail = 'start'; Check Link failure 'verify,config-read,ask-code,publish-code,stop,stopped,start'
 if (!$published) { throw 'delivery lost on a failed restart' }
 # F6b (V2): the TRUE outcome of this delivery, read from the agent's result; only a result naming this delivery counts.
+# JD-A-206: each definite failure has its own code; 59 is only «no result within the wait».
 foreach ($case in @(@('rejected', 'code', 56), @('alreadyLinked', 'register', 57), @('failed', 'openRecords', 58),
-        @('failed', 'unreachable', 59), @('failed', 'http', 59), @('unknown', 'register', 59))) {
+        @('failed', 'unreachable', 60), @('failed', 'http', 61), @('failed', 'response', 61), @('failed', 'store', 62),
+        @('failed', 'inbox', 63))) {
     Reset-State; $tree = $safeTree; $linkResults = @((LinkResult $case[0] $case[1])); Check Link $case[2] $linked
     if ($logLines -notcontains "LINK production $($case[0]) $($case[1])") { throw "result log: $logLines" }
     Assert-CodeNotLogged
 }
-# A result of an earlier delivery, none, or a malformed one: not confirmed after exactly the bounded wait.
+# A result of an earlier delivery, none, a malformed or an unknown one: not confirmed after exactly the bounded wait.
 foreach ($case in @(@($null, 3), @((LinkResult 'linked' 'register' ('e' * 32)), 3), @((LinkResult 'linked' 'register' $null), 3),
-        @((LinkResult 'linked x'), 1), @((LinkResult 'linked' ('r' * 41)), 1))) {
+        @((LinkResult 'linked x'), 3), @((LinkResult 'linked' ('r' * 41)), 3), @((LinkResult 'unknown'), 3), @((LinkResult 'failed' 'other'), 3))) {
     Reset-State; $tree = $safeTree; $linkResults = @($case[0]); Check Link 59 $linked
     if ($resultReads -ne $case[1] -or $linkWaits -ne ($case[1] - 1) -or $logLines[-1] -ne 'LINK production not confirmed') { throw "unconfirmed: $resultReads $linkWaits $($logLines[-1])" }
 }

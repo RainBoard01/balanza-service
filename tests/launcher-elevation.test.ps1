@@ -109,7 +109,13 @@ try {
     Assert-True ($elevations[0].Wait -and $elevations[0].Visible) 'link waits in a visible window'
     Assert-True ($messages[-1] -match 'entregado' -and $messages[-1] -match 'reinici') "link message $($messages[-1])"
     $expected = @{ 50 = 'ocho digitos'; 51 = 'Configurar'; 52 = 'pendiente'; 53 = 'TrazamarAgent'; 54 = 'No se pudo guardar'; 20 = 'codigo 20'
-        55 = 'sesion guardada'; 56 = 'mal escrito o ya vencio'; 57 = 'todavia esta vinculado'; 58 = 'servidor anterior'; 59 = 'service\.log' }
+        55 = 'sesion guardada'; 56 = 'mal escrito o ya vencio'; 57 = 'todavia esta vinculado'; 58 = 'servidor anterior'; 59 = 'en 60 segundos'
+        60 = 'no pudo comunicarse'; 61 = 'respondio con un error'; 62 = 'no pudo guardar'; 63 = 'no pudo leer el codigo' }
+    # JD-A-206: a definite failure says the delivered code is gone and must be delivered again (a new one if it expired).
+    foreach ($exit in 60..63) {
+        Reset-Launcher; $exitCode = $exit; $null = Invoke-Launcher 'Vincular' $root
+        Assert-True ($messages[-1] -match 'vuelve a entregarlo' -and $messages[-1] -match 'si vencio' -and $messages[-1] -notmatch '60 segundos') "link exit $exit wording: $($messages[-1])"
+    }
     foreach ($exit in $expected.Keys) {
         Reset-Launcher; $exitCode = $exit
         $code = Invoke-Launcher 'Vincular' $root
