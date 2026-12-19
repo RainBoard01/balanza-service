@@ -186,18 +186,20 @@ test('agent recreation resumes independent profile counters without exposing cre
   assert.deepEqual(sequences(training), [1, 2]);
 });
 
-test('reservation precedes POST; failed restoration cannot publish a binding or replay credentials', async () => {
+test('reservation precedes POST; an unwritable rejection publishes no binding and stops the credential', async () => {
   const denied = fixture({ production }, {}, { production: { failWrite: 'reserve' } });
   assert.deepEqual(await denied.agent().tick(), { production: 'blocked' });
   assert.deepEqual(denied.request.history(), []);
   assert.deepEqual(denied.store.status('production'), { sequence: undefined, linked: true });
-  const f = fixture({ production }, {}, { production: { failWrite: 'restore' } });
+  // L38: the reservation keeps the credential; a 401 to discover is persisted
+  // as a rejection first. Unwritable: blocked, and no further request.
+  const f = fixture({ production }, { production: [{ status: 401 }] }, { production: { failWrite: 'reject' } });
   const agent = f.agent();
   assert.deepEqual(await agent.tick(), { production: 'blocked' });
-  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: false });
+  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: true });
   assert.equal(agent.bindings('production').size, 0);
-  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
-  assert.equal(f.reports.length, 1);
+  assert.deepEqual(await agent.tick(), { production: 'blocked' });
+  assert.equal(f.beats.length + f.reports.length, 2);
 });
 
 test('exhaustion blocks all requests even with discovery disabled', async () => {
@@ -332,7 +334,57 @@ test('stale, oversized, incomplete or ambiguous acknowledgements invalidate prio
   }
 });
 
-for (const status of [401, 403, 409]) {
+// JD-A X3: after a power cut the sequence reservation may be lost and an old
+// sequence repeated. API 0b87754 answers 409 INVENTORY_SEQUENCE_STALE with
+// lastSequence: continue after it, keeping the credential (L38).
+test('discover 409 INVENTORY_SEQUENCE_STALE continues after lastSequence without a relink', async () => {
+  const devices = [ready];
+  const stale = { status: 409, body: { code: 'INVENTORY_SEQUENCE_STALE', message: 'm', requestId: randomUUID(), lastSequence: 41 } };
+  const f = fixture({ production }, { production: [stale, { body: ack({ sessionGeneration: 7, sequence: 42, devices }) }] });
+  const agent = f.agent();
+  assert.deepEqual(await agent.tick(), online);
+  assert.equal(agent.bindings('production').size, 0);
+  assert.deepEqual(f.store.status('production'), { sequence: 41, linked: true });
+  assert.deepEqual(await agent.tick(), online);
+  assert.equal(agent.bindings('production').size, 1);
+  assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 42]);
+  assert.deepEqual(f.store.status('production'), { sequence: 42, linked: true });
+});
+
+// A session or generation conflict keeps the relink rule (credential erased).
+test('discover 409 CONFLICT relinks', async () => {
+  const conflict = { status: 409, body: { code: 'CONFLICT', message: 'm', requestId: randomUUID() } };
+  const f = fixture({ production }, { production: [conflict] });
+  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
+  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: false });
+  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
+  assert.equal(f.reports.length, 1);
+});
+
+// Fallback, only without any code (no API answers so; a proxy might): jump
+// 1000 forward like U6, keeping the credential.
+for (const [name, reply] of [['no body', { status: 409 }], ['a body without code', { status: 409, body: { message: 'm' } }]]) {
+  test(`discover 409 with ${name} jumps 1000 without a relink`, async () => {
+    const f = fixture({ production }, { production: [reply, { body: ack({ sessionGeneration: 7, sequence: 1002, devices: [ready] }) }] });
+    const agent = f.agent();
+    assert.deepEqual(await agent.tick(), online);
+    assert.deepEqual(f.store.status('production'), { sequence: 1001, linked: true });
+    assert.deepEqual(await agent.tick(), online);
+    assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 1002]);
+  });
+}
+
+// Another code, or a stale reply without a usable lastSequence: transient, nothing written.
+for (const body of [{ code: 'OTHER' }, { code: 'INVENTORY_SEQUENCE_STALE' }, { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: -1 },
+  { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: '41' }, { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: 2 ** 53 }]) {
+  test(`discover 409 ${JSON.stringify(body)} is transient: no jump, no relink`, async () => {
+    const f = fixture({ production }, { production: [{ status: 409, body }] });
+    assert.deepEqual(await f.agent().tick(), online);
+    assert.deepEqual(f.store.status('production'), { sequence: 1, linked: true });
+  });
+}
+
+for (const status of [401, 403]) {
   test(`discover ${status} leaves a durable relink fence`, async () => {
     const f = fixture({ production }, { production: [{ status }] });
     assert.deepEqual(await f.agent().tick(), { production: 'relink' });
@@ -355,8 +407,10 @@ test('synthetic codes are bound to their origin, consumed once and replaced only
   const agent = origin => createAgent({ origins: { production: origin }, store, request,
     discovery: { mode: 'simulator', adapter: createSimulator() } });
   assert.throws(() => store.relink('production', production, '12345678'), TypeError);
+  // JD-B-102: under another origin the delivery is consumed and reported, never sent; it is delivered again.
   assert.deepEqual(await agent(training).tick(), { production: 'blocked' });
   assert.deepEqual(request.history(), []);
+  store.relink('production', production, code);
   for (let i = 0; i < 2; i++) assert.deepEqual(await agent(production).tick(), { production: 'relink' });
   assert.equal(request.history().length, 1);
   assert.throws(() => store.relink('production', training, '12345678'), TypeError);

@@ -33,21 +33,37 @@ function resolveBindings(report, response, uuid) {
   const pending = new Map(devices.map(device => [device.nativeId, device]));
   const printers = new Set();
   const bindings = new Map();
+  // Every reported row, bound or not: what the journal compares its records against.
+  const observed = [];
   for (const row of response.devices) {
     const { nativeId, printerId, bindingGeneration } = row;
     const device = pending.get(nativeId);
     check(device && Object.keys(row).length === 3 && Number.isSafeInteger(bindingGeneration) && bindingGeneration >= 0);
     pending.delete(nativeId);
+    observed.push({ nativeId, serial: device.serial, status: device.status, sessionGeneration, bindingGeneration,
+      printerId: typeof printerId === 'string' ? printerId.toLowerCase() : null });
     if (printerId === null) continue;
     check(uuid(printerId) && bindingGeneration > 0);
     const id = printerId.toLowerCase();
     check(!printers.has(id));
     printers.add(id);
     const { serial, status } = device;
-    if (status !== 'ready' || !serial || devices.some(other => other !== device && other.serial === serial)) continue;
-    bindings.set(id, { nativeId, serial, sessionGeneration, bindingGeneration, sequence });
+    if (status === 'conflict' || !serial || devices.some(other => other !== device && other.serial === serial)) continue;
+    if (status === 'ready') bindings.set(id, { nativeId, serial, sessionGeneration, bindingGeneration, sequence });
   }
-  return bindings;
+  return { bindings, observed };
+}
+
+// API 0b87754: a used or older sequence is 409 INVENTORY_SEQUENCE_STALE with
+// lastSequence (continue after it); a session/generation conflict is 409
+// CONFLICT (relink). Without any code (no API answers so) fall back to the U6
+// jump (`stale: null`). Anything else is transient.
+function conflict(body) {
+  if (body?.code === 'CONFLICT') return 'relink';
+  const last = body?.lastSequence;
+  if (body?.code === 'INVENTORY_SEQUENCE_STALE' && Number.isSafeInteger(last) && last >= 0) return { stale: last };
+  if (body?.code === undefined) return { stale: null };
+  throw Error('Reporte no confirmado.');
 }
 
 function createDiscovery(config, { post, json, uuid, backoff }) {
@@ -62,14 +78,15 @@ function createDiscovery(config, { post, json, uuid, backoff }) {
       const body = { sessionGeneration, sequence, devices };
       check(Buffer.byteLength(JSON.stringify(body)) <= 65536);
       const response = await post('discover', body, agentToken);
+      if (response.status === 409) return conflict(await json(response).catch(() => null));
       if (response.status !== 200) {
         response.body?.cancel().catch(() => {});
-        if ([401, 403, 409].includes(response.status)) return 'relink';
+        if ([401, 403].includes(response.status)) return 'relink';
         throw Error('Reporte no confirmado.');
       }
-      const bindings = resolveBindings(body, await json(response, 65536), uuid);
+      const result = resolveBindings(body, await json(response, 65536), uuid);
       retry.reset();
-      return { bindings, expires };
+      return { ...result, expires };
     } catch {
       retry.fail();
       return null;

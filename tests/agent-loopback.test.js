@@ -48,7 +48,9 @@ async function backend(t, code, sessionGeneration) {
     }
     if (req.url !== '/api/print-agents/discover') return reply(404, {});
     state.sequences.push(body.sequence);
-    if (body.sequence <= state.last) return conflict();
+    if (body.sequence <= state.last) {
+      return reply(409, { code: 'INVENTORY_SEQUENCE_STALE', message: 'm', requestId: randomUUID(), lastSequence: state.last });
+    }
     state.last = body.sequence;
     const devices = body.devices.map(({ nativeId }) => ({ nativeId, printerId, bindingGeneration: 1 }));
     reply(200, { sessionGeneration, sequence: body.sequence, devices });
@@ -69,7 +71,7 @@ function setup(origins, request) {
   return () => createAgent({ origins, store, request, discovery });
 }
 
-test('two TLS backends register once, resume and fence ambiguous BE-03 conflicts independently', async t => {
+test('two TLS backends register once, resume, resync a used sequence and fence a generation conflict', async t => {
   const prod = await backend(t, '00000001', 7);
   const training = await backend(t, '00000002', 2);
   const origins = { production: prod.origin, training: training.origin };
@@ -87,17 +89,39 @@ test('two TLS backends register once, resume and fence ambiguous BE-03 conflicts
   await first.stop();
   const resumed = agent();
   assert.deepEqual(await resumed.tick(), online);
+  // JD-A X3: BE-03 already saw this sequence (a reservation lost to a power
+  // cut). Its 409 INVENTORY_SEQUENCE_STALE is no rejection: the agent continues after lastSequence.
   prod.last = 3;
-  assert.deepEqual(await resumed.tick(), { production: 'relink', training: 'online' });
+  assert.deepEqual(await resumed.tick(), online);
   assert.equal(resumed.bindings('production').size, 0);
   training.generation++;
-  assert.deepEqual(await resumed.tick(), { production: 'relink', training: 'relink' });
+  assert.deepEqual(await resumed.tick(), { production: 'online', training: 'relink' });
+  assert.deepEqual([...resumed.bindings('production').keys()], [prod.printerId]);
   assert.equal(resumed.bindings('training').size, 0);
-  assert.deepEqual(prod.sequences, [1, 2, 3]);
+  assert.deepEqual(prod.sequences, [1, 2, 3, 4]);
   assert.deepEqual(training.sequences, [1, 2, 3]);
+  await resumed.stop();
   const counts = [prod.calls.length, training.calls.length];
-  assert.deepEqual(await agent().tick(), { production: 'relink', training: 'relink' });
+  assert.deepEqual(await agent().tick(), { production: 'online', training: 'relink' });
+  assert.deepEqual(prod.sequences, [1, 2, 3, 4, 5]);
+  counts[0] += 2;
   assert.deepEqual([prod.calls.length, training.calls.length], counts);
+});
+
+test('verified loopback admits only the six BE04 job actions, not administrative operations', async t => {
+  const server = await backend(t, null, 1);
+  const request = loopbackTransport(server.origin, pem.cert);
+  const job = randomUUID();
+  const routes = ['claim', ...['start', 'renew', 'ack', 'fail', 'uncertain'].map(action => job + '/' + action)];
+  for (const route of routes) {
+    const response = await request(server.origin + '/api/print-jobs/' + route, {
+      headers: { 'Content-Length': '2' }, body: '{}',
+    });
+    assert.equal(response.status, 401);
+    await response.body.cancel();
+  }
+  await assert.rejects(request(server.origin + '/api/print-jobs/' + job + '/cancel', {}), TypeError);
+  assert.deepEqual(server.calls, routes.map(route => '/api/print-jobs/' + route));
 });
 
 test('untrusted certificate prevents HTTP and the code is not automatically retried', async t => {
@@ -123,4 +147,21 @@ test('loopback pins each environment and accepts only a public CA, not TLS overr
   for (const ca of [{ rejectUnauthorized: false }, () => {}, 'not a certificate']) {
     assert.throws(() => loopbackTransport(production, ca), TypeError);
   }
+});
+
+// U2 risk: the BE04 attempts read crosses verified TLS like the other agent
+// routes; C3 needs the server's Date header from every reply.
+test('verified loopback admits the attempts read, rejects its variants and exposes the server Date', async t => {
+  const server = await backend(t, null, 1);
+  const request = loopbackTransport(server.origin, pem.cert);
+  const response = await request(server.origin + '/api/print-agents/attempts', {
+    headers: { 'Content-Length': '2' }, body: '{}',
+  });
+  assert.equal(response.status, 401);
+  assert.ok(Number.isFinite(Date.parse(response.headers.get('date'))));
+  await response.body.cancel();
+  for (const route of ['attempts/x', 'attempts?x', 'attempts#', 'attempt', 'resolve', '../print-agents/attempts']) {
+    await assert.rejects(request(server.origin + '/api/print-agents/' + route, {}), /Destino local inválido/);
+  }
+  assert.deepEqual(server.calls, ['/api/print-agents/attempts']);
 });

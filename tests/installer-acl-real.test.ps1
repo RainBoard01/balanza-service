@@ -43,6 +43,9 @@ Assert-True ($work.StartsWith($env:TEMP, [StringComparison]::OrdinalIgnoreCase))
 New-Item -ItemType Directory -Path $work | Out-Null
 $pinned = Open-PinnedDirectory $work $false
 try { $work = (Read-PinnedIdentity $pinned).Final } finally { $pinned.Dispose() }
+# T8b: Fresh and Upgrade create the agent folder; here it is a scratch path, never %ProgramData%\TrazamarAgent.
+$AgentDir = Join-Path $work 'TrazamarAgent'
+Assert-True ($AgentDir.StartsWith("$work\")) 'agent folder outside the work folder'
 $app = "$work\install"
 $outside = "$work\outside"
 try {
@@ -344,6 +347,79 @@ try {
     Assert-True ($threw -and (Test-Path -LiteralPath "$work\gen\files\READY") -and !(Test-Path -LiteralPath "$work\gen\files.old")) 'interrupted swap not recovered'
     Write-Output 'PASS backup generations swap by rename and recover from an interrupted swap'
 
+    # T8b: the agent folder: strict protected create, idempotent, accepted by profile-store, an existing one never changed.
+    if ($elevated) {
+        Assert-True ($AgentDir -eq "$work\TrazamarAgent") 'agent folder outside the work folder'
+        if (Test-Path -LiteralPath $AgentDir) { Remove-Item -LiteralPath $AgentDir -Recurse -Force }    # a phase above may have created it
+        $script:agentLog = @()
+        function Write-LifecycleLog($Message) { $script:agentLog += $Message }
+        Initialize-AgentRoot
+        $entry = Read-AgentRoot
+        Assert-True (Test-AgentRoot $entry) 'created agent folder refused'
+        Assert-True ($entry.Owner -eq 'S-1-5-32-544' -and $entry.Protected -and
+            !@($entry.Rules | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544' }).Count) 'agent folder owner or DACL'
+        $before = Get-Descriptor $AgentDir
+        Initialize-AgentRoot
+        Assert-True ((Get-Descriptor $AgentDir) -eq $before -and !$agentLog.Count) "second run changed the agent folder: $agentLog"
+        # The check the agent itself runs (profile-store Assert-Private) for the LocalSystem service.
+        $store = Get-Content -Raw -LiteralPath "$PSScriptRoot\..\src\agent\profile-store.ps1"
+        . ([scriptblock]::Create([regex]::Match($store, '(?ms)^function Assert-Private\(\$item\) \{.*?^\}').Value))
+        $sid = 'S-1-5-18'
+        Assert-Private (Get-Item -LiteralPath $AgentDir -Force)
+        # Link helper delivery: what profile-store's take reads ({ origin, code } as text), with a descriptor it accepts.
+        Assert-True (!(Test-LinkPending 'production')) 'pending before delivery'
+        Publish-LinkCode 'production' 'https://staging.example.com' '01234567' ('d' * 32)
+        $inbox = Get-Item -LiteralPath "$AgentDir\production.inbox" -Force
+        Assert-Private $inbox
+        $acl = $inbox.GetAccessControl()
+        Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $acl.AreAccessRulesProtected) 'inbox owner or protection'
+        $data = [IO.File]::ReadAllText($inbox.FullName) | ConvertFrom-Json
+        Assert-True ($data.origin -ceq 'https://staging.example.com' -and $data.code -is [string] -and $data.code -ceq '01234567' -and $data.delivery -ceq ('d' * 32)) "inbox content $($data | ConvertTo-Json -Compress)"
+        Assert-True (Test-LinkPending 'production') 'pending not detected'
+        $threw = $false
+        try { Publish-LinkCode 'production' 'https://staging.example.com' '76543210' ('e' * 32) } catch { $threw = $true }
+        Assert-True ($threw -and ([IO.File]::ReadAllText($inbox.FullName) | ConvertFrom-Json).code -ceq '01234567') 'pending delivery overwritten'
+        Assert-True (!@(Get-ChildItem -LiteralPath $AgentDir -Filter '*.tmp' -Force).Count) 'temporary file left behind'
+        Remove-Item -LiteralPath $inbox.FullName -Force
+        # F6b: the agent's result as the Link phase reads it; absent (or unreadable) is $null; a stored profile is detected.
+        Assert-True ($null -eq (Read-LinkResult 'production') -and !(Test-LinkSession 'production')) 'result or session before any'
+        [IO.File]::WriteAllText("$AgentDir\production.link-result", '{"profile":"production","status":"alreadyLinked","reason":"register","at":"2026-12-19T00:00:00.000Z","delivery":"' + ('d' * 32) + '"}')
+        $result = Read-LinkResult 'production'
+        Assert-True ($result.status -ceq 'alreadyLinked' -and $result.delivery -ceq ('d' * 32)) "result read $($result | ConvertTo-Json -Compress)"
+        [IO.File]::WriteAllText("$AgentDir\production.link-result", '{"status":')
+        Assert-True ($null -eq (Read-LinkResult 'production')) 'malformed result not null'
+        [IO.File]::WriteAllText("$AgentDir\production.dpapi", 'x')
+        Assert-True (Test-LinkSession 'production') 'stored session not detected'
+        foreach ($name in 'production.link-result', 'production.dpapi') { Remove-Item -LiteralPath "$AgentDir\$name" -Force }
+        # F6b: profile-store's own 'result' and 'archive' branches (real Save-File / Find-File) in this protected folder.
+        foreach ($function in 'Find-File', 'Save-File', 'ConvertTo-StoreJson') {
+            . ([scriptblock]::Create([regex]::Match($store, "(?ms)^function $function\(.*?^\}").Value))
+        }
+        $branch = { param($op) [regex]::Match($store, "(?ms)^    if \(\`$request\.operation -eq '$op'\) \{.*?^    \}").Value }
+        $root = $AgentDir; $name = 'production'
+        foreach ($status in 'rejected', 'linked') {
+            $request = [pscustomobject]@{ operation = 'result'; env = $name; value = [pscustomobject]@{ profile = $name; status = $status; reason = 'code'; at = '2026-12-19T00:00:00.000Z'; delivery = ('d' * 32) } }
+            . ([scriptblock]::Create((& $branch 'result')))
+            $result = Read-LinkResult $name
+            Assert-True ($result.status -ceq $status -and $result.delivery -ceq ('d' * 32)) "store result $status"
+        }
+        Assert-Private (Get-Item -LiteralPath "$AgentDir\production.link-result" -Force)
+        $file = "$AgentDir\production.dpapi"; [IO.File]::WriteAllText($file, 'sealed'); $existing = Find-File $file
+        $request = [pscustomobject]@{ operation = 'archive'; env = $name }
+        . ([scriptblock]::Create((& $branch 'archive')))
+        $archived = @(Get-ChildItem -LiteralPath $AgentDir -Filter 'production.dpapi.archived-*' -Force)
+        Assert-True (!(Test-Path -LiteralPath $file) -and $archived.Count -eq 1 -and $archived[0].Name -cmatch '^production\.dpapi\.archived-\d{8}T\d{9}Z$' -and
+            [IO.File]::ReadAllText($archived[0].FullName) -ceq 'sealed') "archive $($archived.Name)"
+        foreach ($item in @($archived) + @(Get-Item -LiteralPath "$AgentDir\production.link-result" -Force)) { Remove-Item -LiteralPath $item.FullName -Force }
+        Write-Output 'PASS link delivery: atomic, never over a pending one, owner Administrators and accepted by profile-store'
+        Remove-Item -LiteralPath $AgentDir -Force
+        New-Item -ItemType Directory -Path $AgentDir | Out-Null    # someone else's folder: inherited, user-owned
+        $before = Get-Descriptor $AgentDir
+        Initialize-AgentRoot
+        Assert-True ((Get-Descriptor $AgentDir) -eq $before) 'existing agent folder changed'
+        Assert-True ($agentLog -contains 'AGENT folder TrazamarAgent not safe, left untouched') "unsafe agent folder not logged: $agentLog"
+        Write-Output 'PASS agent folder: protected strict create, idempotent, accepted by profile-store, existing folder never changed'
+    } else { Write-Output 'SKIP agent folder (needs elevation)' }
 }
 finally {
     foreach ($link in @(Read-LinkedPaths $work | Where-Object { $_.StartsWith($work) -and $_ -ne $work })) {

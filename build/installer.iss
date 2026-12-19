@@ -88,6 +88,8 @@ Source: "staging\config.default.json"; DestDir: "{app}\app"; DestName: "config.j
 ; Scripts auxiliares
 Source: "staging\ver-logs.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "reiniciar-servicio.cmd"; DestDir: "{app}"; Flags: ignoreversion
+; Lanzador de Configurar y Reiniciar: verifica el hash del ayudante contra el manifiesto y pide permiso de administrador (U1c)
+Source: "lanzador.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "staging\test-manual.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Config wizard (si existe)
@@ -98,10 +100,12 @@ Source: "staging\config-wizard.html"; DestDir: "{app}"; Flags: ignoreversion ski
 Name: "{app}\logs"
 
 [Icons]
-; Menú de inicio
-Name: "{group}\Configurar {#MyAppName}"; Filename: "{app}\app\config.json"
+; Menú de inicio. Configurar y Reiniciar pasan por el lanzador de la carpeta protegida, que pide permiso de administrador.
+Name: "{group}\Configurar {#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Configurar"
 Name: "{group}\Ver Logs"; Filename: "{app}\ver-logs.cmd"
-Name: "{group}\Reiniciar Servicio"; Filename: "{app}\reiniciar-servicio.cmd"
+Name: "{group}\Reiniciar Servicio"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Reiniciar"
+; T8b: entrega el codigo de vinculacion del agente de impresion (lo escribe un administrador en la ventana elevada)
+Name: "{group}\Vincular agente de impresion"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Vincular"
 Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
@@ -118,6 +122,8 @@ Type: filesandordirs; Name: "{app}\app\node_modules"; Check: IsInPlacePrepared
 [UninstallDelete]
 ; Eliminar logs al desinstalar
 Type: filesandordirs; Name: "{app}\logs"
+; El manifiesto del lanzador lo escribe WriteLauncherManifest, no la seccion de archivos
+Type: files; Name: "{app}\lanzador-manifiesto.txt"
 
 [Code]
 var
@@ -244,6 +250,15 @@ begin
       Result := Result + #13#10 + Lines[GetArrayLength(Lines) - 1];
 end;
 
+// Manifiesto del lanzador en la carpeta protegida: hash del ayudante calculado al compilar (mismo valor que exige el desinstalador).
+// Se escribe antes de la fase Fresh/Upgrade; si la actualizacion se revierte en el sitio, el ayudante restaurado no coincide
+// y el lanzador se niega hasta reinstalar (falla cerrado).
+function WriteLauncherManifest(): Boolean;
+begin
+  Result := SaveStringToFile(ExpandConstant('{app}\lanzador-manifiesto.txt'),
+    'service-lifecycle.ps1={#LifecycleSha256}' + #13#10, False);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -266,6 +281,8 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    if not WriteLauncherManifest() then
+      RaiseException('No se pudo escribir el manifiesto del lanzador (lanzador-manifiesto.txt) en la carpeta de instalacion.');
     if FreshInstall then Phase := 'Fresh' else Phase := 'Upgrade';
     Code := RunLifecycle(Phase);
     if Code <> 0 then

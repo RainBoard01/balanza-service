@@ -105,8 +105,32 @@ function Save-File($file, $bytes, $replace) {
     }
 }
 
+# T8a: the 32-byte journal key, sealed with DPAPI like the profiles (never in
+# plaintext on disk). Created once; the same key is returned afterwards.
+function Get-JournalKey($file) {
+    Add-Type -AssemblyName System.Security
+    $entropy = [Text.Encoding]::UTF8.GetBytes('TrazamarAgent:journal')
+    $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+    if (Find-File $file) {
+        return ,[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($file), $entropy, $scope)
+    }
+    $key = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
+    Save-File $file ([Security.Cryptography.ProtectedData]::Protect($key, $entropy, $scope)) $false
+    return ,$key
+}
+
 function Assert-FixedVolume($drive) {
     if (-not $drive.IsReady -or $drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'volume' }
+}
+
+# T9a: the contract with windows-store.js is exit 0 and exactly one JSON value on stdout (any failure: exit 1, nothing;
+# D7: exit 3 or 4 for a missing or unsafe agent folder, 5 if it could not be checked, nothing).
+# Windows PowerShell 5.1 writes nothing for ConvertTo-Json -InputObject $null, so a missing profile or inbox is the
+# literal null. -InputObject, never the pipeline: an empty or single-element array stays one value.
+function ConvertTo-StoreJson($value) {
+    if ($null -eq $value) { return 'null' }
+    return ConvertTo-Json -InputObject $value -Compress -Depth 5
 }
 
 function Execute($request) {
@@ -115,9 +139,23 @@ function Execute($request) {
     if ($parent.FullName -notmatch '^[A-Za-z]:\\ProgramData$' -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'parent' }
     Assert-FixedVolume ([IO.DriveInfo]::new($parent.Root.FullName))
     $root = Join-Path $parent.FullName 'TrazamarAgent'
-    $directory = Get-Item -LiteralPath $root -Force
-    if (!$directory.PSIsContainer) { throw 'directory' }
-    Assert-Private $directory
+    # D7 (T9b): a missing (exit 3) or unsafe (exit 4) agent folder has its own exit code for the agent's log.
+    # Residual JD-A-106: exit 4 only for the guard's own verdicts; any other exception could not check it (exit 5).
+    try { $directory = Get-Item -LiteralPath $root -Force }
+    catch [System.Management.Automation.ItemNotFoundException] { throw 'root missing' }
+    try {
+        if (!$directory.PSIsContainer) { throw 'directory' }
+        Assert-Private $directory
+    } catch { if ("$_" -cin 'directory', 'link', 'owner', 'acl', 'inheritance') { throw 'root unsafe' }; throw 'root unchecked' }
+    if ($request.operation -eq 'journal') {
+        # Created inside the private root, so it inherits its protected DACL;
+        # Node checks the directory ACL again right before opening it.
+        $journal = Join-Path $root 'journal'
+        if (!(Test-Path -LiteralPath $journal)) { [void](New-Item -ItemType Directory -Path $journal) }
+        $key = Get-JournalKey (Join-Path $root 'journal.dpapi')
+        try { return @{ directory = $journal; key = [Convert]::ToBase64String($key) } }
+        finally { [Array]::Clear($key, 0, $key.Length) }
+    }
     if ($request.operation -eq 'identity') {
         $file = Join-Path $root 'installation.uuid'
         if (!(Find-File $file)) {
@@ -137,9 +175,20 @@ function Execute($request) {
         [IO.File]::Delete($file)
         return $data
     }
+    if ($request.operation -eq 'result') {
+        # V2: the Link phase reads it as an administrator; no code or credential ever reaches it.
+        $file = Join-Path $root "$name.link-result"
+        Save-File $file ([Text.Encoding]::UTF8.GetBytes((ConvertTo-StoreJson $request.value))) ($null -ne (Find-File $file))
+        return $true
+    }
     Add-Type -AssemblyName System.Security
     $file = Join-Path $root "$name.dpapi"
     $existing = Find-File $file
+    if ($request.operation -eq 'archive') {
+        # JD-B-102: renamed inside the protected folder, never deleted; identity ignores the archive.
+        if ($existing) { [IO.File]::Move($file, "$file.archived-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')) }
+        return $true
+    }
     $entropy = [Text.Encoding]::UTF8.GetBytes("TrazamarAgent:$name")
     $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
     if ($request.operation -eq 'read') {
@@ -157,5 +206,10 @@ function Execute($request) {
 try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $result = Execute ([Console]::In.ReadToEnd() | ConvertFrom-Json)
-    [Console]::Write((ConvertTo-Json -InputObject $result -Compress -Depth 5))
-} catch { exit 1 }
+    [Console]::Write((ConvertTo-StoreJson $result))
+} catch {
+    if ("$_" -eq 'root missing') { exit 3 }
+    if ("$_" -eq 'root unsafe') { exit 4 }
+    if ("$_" -eq 'root unchecked') { exit 5 }
+    exit 1
+}

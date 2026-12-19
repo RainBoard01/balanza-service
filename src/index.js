@@ -11,6 +11,7 @@ const fs = require('fs');
 const SerialReader = require('./serial-reader');
 const WeightParser = require('./weight-parser');
 const Logger = require('./logger');
+const { createRunner } = require('./agent/runner');
 
 // Cargar configuración
 function loadConfig() {
@@ -59,6 +60,8 @@ function loadConfig() {
 const config = loadConfig();
 const logger = new Logger(config.logging);
 const parser = new WeightParser(config.parser);
+// T8b: agente de impresión en un hilo aparte, apagado salvo config.agent.enabled === true (docs/agent-config.md).
+const agentRunner = createRunner({ config, logger });
 
 // Estado actual del peso
 let currentWeight = {
@@ -405,6 +408,9 @@ server.listen(config.server.port, config.server.host, () => {
 
 	// Iniciar lectura serial
 	serialReader.connect();
+
+	// Agente de impresión (T8b): después de la balanza; un fallo del agente nunca la detiene.
+	agentRunner.start();
 });
 
 // Manejo de señales para cierre limpio
@@ -413,6 +419,11 @@ process.on('SIGTERM', gracefulShutdown);
 
 async function gracefulShutdown() {
 	logger.info('Cerrando servicio...');
+
+	// T8b: corte total a los 19,5 s, dentro de la ventana de 20 s de NSSM (AppStopMethod*).
+	setTimeout(() => process.exit(1), 19500).unref();
+	// El agente drena hasta 15 s (se corta a los 18 s) mientras la balanza sigue; después, el cierre de siempre.
+	await agentRunner.stop();
 
 	// Detener heartbeat
 	if (heartbeatInterval) {

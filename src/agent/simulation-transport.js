@@ -2,9 +2,14 @@
 
 const { request: httpsRequest } = require('node:https');
 const { X509Certificate } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 
 // A wrapper, bound function or proxy cannot inherit a transport's authority.
 const transports = new WeakMap();
+// The scripted server's clock, untouched by a test that skews the agent's Date.now.
+const serverClock = Date.now;
+const agents = /^\/api\/print-agents\/(register|heartbeat|discover|attempts)$/;
+const jobs = /^\/api\/print-jobs\/(claim|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/(start|renew|ack|fail|uncertain))$/;
 
 function trustedTransport(request, profiles) {
   const targets = transports.get(request);
@@ -32,14 +37,30 @@ function scriptedTransport(fixtures) {
       options.body = body;
       history.push({ url, options, data: JSON.parse(body) });
     } else {
-      history.push({ url, options });
+      const entry = { url, options };
+      if (route === 'claim' && jobs.test(pathname)) {
+        const { requestId } = JSON.parse(body);
+        if (typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId)) entry.requestId = requestId;
+      }
+      history.push(entry);
     }
     if (history.length > 64) history.shift();
-    const entries = profile?.[route];
+    // A queue per printer (`claim:<printerId>`) or per job (`<jobId>/<action>`)
+    // takes precedence over the route's shared queue.
+    const keyed = route === 'claim' ? `claim:${JSON.parse(body).printerId}` : pathname.split('/').slice(-2).join('/');
+    const entries = profile?.[keyed] ?? profile?.[route];
     const reply = Array.isArray(entries) ? entries.shift() : entries;
+    if (reply?.expected && (!authenticated || !isDeepStrictEqual(reply.expected, JSON.parse(body)))) {
+      return new Response(null, { status: 422 });
+    }
     if (!reply || reply.lost) throw Error('Sin respuesta simulada.');
+    // `delay` holds the reply (on the timers the test controls); like Node's HTTP
+    // server every reply carries a Date unless `date: null` removes it or a
+    // string replaces it.
+    if (reply.delay) await new Promise(resolve => setTimeout(resolve, reply.delay));
     const status = reply.status ?? 200;
-    return reply.body === undefined ? new Response(null, { status }) : Response.json(reply.body, { status });
+    const init = { status, headers: reply.date === null ? {} : { date: reply.date ?? new Date(serverClock()).toUTCString() } };
+    return reply.body === undefined ? new Response(null, init) : Response.json(reply.body, init);
   }
   request.history = () => structuredClone(history);
   transports.set(request, null);
@@ -82,7 +103,7 @@ function loopbackTransport(origins, ca) {
     const endpoint = new URL(url);
     const target = targets.get(endpoint.origin);
     if (!target || url !== endpoint.origin + endpoint.pathname ||
-        !/^\/api\/print-agents\/(register|heartbeat|discover)$/.test(endpoint.pathname)) {
+        (!agents.test(endpoint.pathname) && !jobs.test(endpoint.pathname))) {
       throw new TypeError('Destino local inválido.');
     }
     // No DNS, shared agent, custom dispatcher or redirect handling. TLS stays verified.
@@ -90,7 +111,8 @@ function loopbackTransport(origins, ca) {
       const req = httpsRequest({
         hostname: '127.0.0.1', port: target.port, path: endpoint.pathname, ca,
         method: 'POST', headers, signal, agent: false, rejectUnauthorized: true,
-      }, response => resolve({ status: response.statusCode, body: webBody(response) }));
+      }, response => resolve({ status: response.statusCode, body: webBody(response),
+        headers: { get: name => response.headers[name.toLowerCase()] ?? null } }));
       req.on('error', reject);
       req.end(body);
     });

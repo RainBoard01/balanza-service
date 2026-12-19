@@ -21,9 +21,9 @@ test('lifecycle helper is extractable by Inno and the installed copy remains', (
 	assert.equal(entries.filter(line => line.includes('DestDir: "{app}"') && !line.includes('dontcopy')).length, 1);
 });
 
-test('existing AppId and Start-menu shortcut are pre-existing and unchanged', () => {
+test('existing AppId is unchanged; the «Configurar» shortcut keeps its name and now runs the launcher (U1c)', () => {
 	assert.match(iss, /AppId=\{\{B4L4NZ4-S3RV-D1PR-0M4R-000000000001\}\r?\n/);
-	assert.ok(iss.includes('Name: "{group}\\Configurar {#MyAppName}"; Filename: "{app}\\app\\config.json"'));
+	assert.ok(iss.includes('Name: "{group}\\Configurar {#MyAppName}"; Filename: "{sys}\\WindowsPowerShell\\v1.0\\powershell.exe"'));
 	const doc = fs.readFileSync(path.join(__dirname, '../docs/installer-upgrade.md'), 'utf8');
 	for (const text of ['AppId', 'Configurar', 'e5b848d', '14/14', 'v1.1.0', 'pendiente', 'SHA completos']) assert.ok(doc.includes(text), text);
 });
@@ -102,7 +102,7 @@ test('recovery codes (AG-04d): 40 keeps start=auto, 41 keeps the marked new root
 	assert.ok(/NO esta en ejecucion/.test(message(43)) && /NO se pudo deshabilitar/.test(message(44)) && /de inmediato/.test(message(44)));
 	assert.match(iss, /\(Result = 29\) or \(Result = 30\) or \(Result = 40\) or \(Result = 41\) or \(Result = 43\)/);
 	const mock = fs.readFileSync(path.join(__dirname, 'installer-upgrade.test.ps1'), 'utf8');
-	for (const text of ["'healthy,committed'", 'Check Upgrade 40', 'Check Rollback 41', 'Check Upgrade 41', "Check Prepare 42", "Check Rollback 43", "Check Prepare 44", "$startMode = 'Disabled'; Check Upgrade 0 'verify,enable,start"]) assert.ok(mock.includes(text), text);
+	for (const text of ["'healthy,committed'", 'Check Upgrade 40', 'Check Rollback 41', 'Check Upgrade 41', "Check Prepare 42", "Check Rollback 43", "Check Prepare 44", "$startMode = 'Disabled'; Check Upgrade 0 'verify,enable,set,set,set,start"]) assert.ok(mock.includes(text), text);
 	for (const text of ['código 40', 'código 41', 'código 42', 'código 43', 'código 44', "fase `healthy`", 'start=auto']) assert.ok(readDoc().includes(text), text);
 });
 
@@ -230,8 +230,8 @@ test('local and CI installers use the same tracked lifecycle and restart scripts
 
 test('manual restart accepts stopped, rejects errors and verifies running', () => {
 	const cmd = read('reiniciar-servicio.cmd');
-	assert.match(cmd, /service-lifecycle\.ps1" -Phase Restart -Root "%~dp0\."/);
-	assert.match(cmd, /if not "%errorlevel%"=="0"[\s\S]+exit \/b 1[\s\S]+echo Servicio reiniciado/i);
+	// U1c: the script runs the launcher, which verifies the helper hash and elevates (tests/launcher-elevation.test.*).
+	assert.match(cmd, /lanzador\.ps1" -Accion Reiniciar\r?\nexit \/b %errorlevel%/);
 	assert.match(lifecycle, /'Restart'[\s\S]+Stop-RegisteredService[\s\S]+Invoke-Nssm start BalanzaService\s+Confirm-Running/);
 	assert.match(lifecycle, /'Running','Paused'[\s\S]+'Stopped','StopPending'/);
 });
@@ -285,7 +285,8 @@ test('real NSSM 2.24 registration is <root>\\nssm.exe with no arguments; any oth
 });
 
 test('fresh NSSM defaults and optional wizard retained; uninstall still removes service', () => {
-	assert.equal(lifecycle.match(/Invoke-Nssm set /g)?.length, 9);
+	// 9 registration settings in Fresh plus the one Set-StopWindow line (T8b).
+	assert.equal(lifecycle.match(/Invoke-Nssm set /g)?.length, 10);
 	assert.match(iss, /config-wizard.html.*unchecked; Check: IsFreshInstall/);
 	assert.match(lifecycle, /Invoke-Nssm remove BalanzaService confirm/);
 });
@@ -297,7 +298,7 @@ test('every action is pinned to a full commit SHA with its tag as a comment', ()
 });
 
 test('binary backup precedes the stop; failed start rolls back, restarts and confirms Running', () => {
-	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback'\)/);
+	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback','Link'\)/);
 	assert.match(lifecycle, /Backup-InstallFiles \$Root \$BackupDir\s+Assert-SafeTree \(Join-Path \$BackupDir 'files\.new'\) ''\s+Publish-InstallBackup \$BackupDir\s+\} catch \{ Stop-Lifecycle 27[\s\S]+Stop-ForPhase \$Phase/);
 	for (const item of ['node.exe', 'nssm.exe', 'service-lifecycle.ps1', 'app\\src', 'app\\node_modules', 'READY']) assert.ok(lifecycle.includes(item), item);
 	assert.match(lifecycle, /function Restore-Previous[\s\S]+Stop-ServiceForRollback[\s\S]+Restore-InstallFiles[\s\S]+Stop-Disabled[\s\S]+Invoke-Nssm start BalanzaService; Confirm-Running[\s\S]+Stop-Lifecycle 40/);
@@ -399,7 +400,7 @@ test('binary backup is built in files.new and swapped by rename; a broken source
 test('after Confirm-Running the upgrade checks service, child process and port through adapters; unhealthy rolls back', () => {
 	const decisions = decisionsOf();
 	assert.match(decisions, /\$HealthSamples = 20/);
-	assert.match(decisions, /Restore-MarkedServiceStart \$Root \$BackupDir\s+Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root\s+Set-MigrationPhase \$Root \$BackupDir 'healthy'; Complete-Migration \$Root \$BackupDir; return 0\s+\} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
+	assert.match(decisions, /Restore-MarkedServiceStart \$Root \$BackupDir\s+Initialize-AgentRoot; Set-StopWindow\s+Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy \$Root\s+Set-MigrationPhase \$Root \$BackupDir 'healthy'; Complete-Migration \$Root \$BackupDir; return 0\s+\} catch \{ \}\s+Restore-Previous[\s\S]+Stop-Lifecycle 29/);
 	assert.match(decisions, /function Confirm-Healthy[\s\S]+Read-ServiceHealth \$Root \} catch \{ Fail-Health "probe failed[\s\S]+child process restarted[\s\S]+\$accepted = \$true[\s\S]+\$configured -and !\$accepted\) \{ Fail-Health 'port not listening'/);
 	const adapters = serviceOf();
 	assert.match(adapters, /function Read-ServiceHealth[\s\S]+Win32_Service[\s\S]+ParentProcessId[\s\S]+CreationDate[\s\S]+Read-ServicePort \$Root[\s\S]+function Read-ServicePort[\s\S]+app\\config\.json[\s\S]+function Test-LoopbackPort[\s\S]+ConnectAsync\('127\.0\.0\.1'/);
@@ -419,4 +420,25 @@ test('no in-place hardening window remains; the unsafe-tree messages and shipped
 	assert.match(iss, /21: Result := [^\n]*enlace fisico \(hard link\)[^\n]*fsutil hardlink list/);
 	assert.ok(iss.includes('Excludes: "\\config.json"'));
 	assert.doesNotMatch(decisionsOf(), /Start-Sleep|Add-Type|DllImport|ConnectAsync|\[Balanza\./);
+});
+
+test('T8b: a 20 s NSSM stop window and the protected agent folder in Fresh and in Upgrade, before the start; uninstall keeps the folder', () => {
+	const decisions = decisionsOf();
+	assert.match(decisions, /\$StopWindowMs = 20000\n/);
+	assert.match(decisions, /function Set-StopWindow \{\s+foreach \(\$method in 'AppStopMethodConsole', 'AppStopMethodWindow', 'AppStopMethodThreads'\) \{\s+Invoke-Nssm set BalanzaService \$method \$StopWindowMs/);
+	assert.match(decisions, /AppRotateBytes 1048576\s+Initialize-AgentRoot\s+Set-StopWindow\s+\}/);
+	const upgrade = decisions.match(/if \(\$Phase -eq 'Upgrade'\) \{[\s\S]+?\n    \}\n/)[0];
+	assert.ok(upgrade.indexOf('Set-StopWindow') < upgrade.indexOf('Invoke-Nssm start') && upgrade.indexOf('try {') < upgrade.indexOf('Set-StopWindow'));
+	// The folder: strict create with the backup folder's protected DACL (SYSTEM and Administrators, nothing for Users), never adopted.
+	assert.match(adaptersOf(), /\$AgentDir = Join-Path \(\[Environment\]::GetFolderPath\('CommonApplicationData'\)\) 'TrazamarAgent'/);
+	assert.match(adaptersOf(), /function New-AgentRoot \{ New-ProtectedDirectory \$AgentDir \$BackupSddl \}/);
+	assert.match(decisions, /\$BackupSddl = 'O:BAD:PAI\(A;OICI;FA;;;SY\)\(A;OICI;FA;;;BA\)'/);
+	const init = decisions.match(/function Initialize-AgentRoot \{[\s\S]+?\n\}\n/)[0];
+	assert.match(init, /failed 183[\s\S]+Test-AgentRoot[\s\S]+not safe, left untouched[\s\S]+catch \{ Write-LifecycleLog/);
+	assert.doesNotMatch(init, /Stop-Lifecycle|SetAccessControl|Remove-/);
+	assert.doesNotMatch(iss, /TrazamarAgent/);
+	const real = fs.readFileSync(path.join(__dirname, 'installer-acl-real.test.ps1'), 'utf8');
+	assert.ok(real.indexOf("$AgentDir = Join-Path $work 'TrazamarAgent'") < real.indexOf('Invoke-Lifecycle'), 'real test never touches %ProgramData%');
+	const support = fs.readFileSync(path.join(__dirname, '../docs/soporte-instalador.md'), 'utf8');
+	for (const text of ['20 s', 'AppStopMethodConsole', '%ProgramData%\\TrazamarAgent', 'se conserva al desinstalar']) assert.ok(support.includes(text), text);
 });
