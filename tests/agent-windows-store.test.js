@@ -373,3 +373,43 @@ test('D9: real path: a normal online cycle spawns no PowerShell; sequences stay 
   assert.deepEqual(written, [100, 200]);
   assert.deepEqual(sequences, [...Array.from({ length: 11 }, (_, i) => i + 1), ...Array.from({ length: 11 }, (_, i) => i + 101)]);
 });
+
+// JD-A-106: the ACL probe answers false only on Assert-InstallPath's own verdict
+// (exit 4); PowerShell missing, timed out or failing otherwise, a missing guard
+// or no Windows throw STORE_UNCHECKED (retried, never «rename the folder»).
+test('windows store: the ACL probe is false only on the guard verdict; anything that prevents the check is STORE_UNCHECKED', t => {
+  const fs = require('node:fs');
+  if (process.platform !== 'win32') {
+    assert.throws(() => require('../src/agent/windows-store').aclProbe('/tmp/x'), { code: 'STORE_UNCHECKED' });
+  }
+  const outcomes = [];
+  const scripts = [];
+  t.mock.method(childProcess, 'execFileSync', (file, args) => {
+    assert.match(file, /WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/);
+    scripts.push(Buffer.from(args.at(-1), 'base64').toString('utf16le'));
+    const outcome = outcomes.shift();
+    if (outcome) throw Object.assign(Error('powershell'), { status: null, signal: null, ...outcome });
+    return null;
+  });
+  const { store } = fakeStore(t, {});
+  const root = 'C:\\ProgramData\\TrazamarAgent\\journal';
+  assert.equal(store.aclProbe(root), true);
+  assert.match(scripts[0], /catch \{ if \("\$_" -in 'install link','install owner','install acl','writable install'\) \{ exit 4 \}; throw \}/);
+  outcomes.push({ status: 4 });
+  assert.equal(store.aclProbe(root), false);
+  for (const outcome of [{ status: 1 }, { code: 'ETIMEDOUT', signal: 'SIGTERM' }, { code: 'ENOENT' }, { status: 4, signal: 'SIGTERM' }]) {
+    outcomes.push(outcome);
+    assert.throws(() => store.aclProbe(root), { code: 'STORE_UNCHECKED' }, JSON.stringify(outcome));
+  }
+  assert.throws(() => store.aclProbe(undefined), { code: 'STORE_UNCHECKED' });
+  // A profile-store.ps1 without the guard: never checked, never true.
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...rest) => String(file).endsWith('profile-store.ps1') ? 'no guard here' : read(file, ...rest));
+  const id = require.resolve('../src/agent/windows-store');
+  delete require.cache[id];
+  const bare = require(id);
+  delete require.cache[id];
+  const calls = scripts.length;
+  assert.throws(() => bare.aclProbe(root), { code: 'STORE_UNCHECKED' });
+  assert.equal(scripts.length, calls);
+});

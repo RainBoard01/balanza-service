@@ -16,6 +16,8 @@ const { EventEmitter } = require('node:events');
 const Logger = require('../src/logger');
 const { createRunner } = require('../src/agent/runner');
 const { serve } = require('../src/agent/worker');
+const { openJournal } = require('../src/agent/journal');
+const { randomBytes } = require('node:crypto');
 
 const fake = join(__dirname, 'fixtures', 'agent-worker-fake.js');
 const block = mode => ({ enabled: true, adapter: 'simulator', origins: { production: `https://${mode}.example.com` },
@@ -148,6 +150,47 @@ test('the real worker.js: without the Windows service store the creation fails c
   await instance.stop();
 });
 
+// JD-A-105: the main thread filters the thread's entries again (runner.js): a
+// thread that posts raw entries never reaches the service log with a field,
+// value, level or event name the fixed shape does not allow.
+test('entries posted by the thread pass the fixed-shape filter again on the main thread', async t => {
+  const { runner: instance, texts, count } = runner(t, { agent: block('leak') });
+  instance.start();
+  await until(() => count('fake.started'));
+  await instance.stop();
+  const leaked = texts().filter(text => /fake\.(leak|trace)|Bearer|secret/.test(text));
+  assert.deepEqual(leaked, ['[agente] fake.leak code=ok']);
+});
+
+// V1 (JD-A-102/JD-B-101): the real worker.js and runtime.js with an injected
+// store. Each thread dies of an uncaught exception 300 ms after start, inside the
+// service's own process (same PID): every restart opens the journal again.
+test('V1: a thread that dies 300 ms after start never keeps the journal from the next thread', async t => {
+  const base = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'balanza-v1-'));
+  const directory = join(base, 'TrazamarAgent', 'journal');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(base, 'TrazamarAgent'), 0o700);
+  const key = randomBytes(32);
+  Object.assign(process.env, { AGENT_TEST_JOURNAL: directory, AGENT_TEST_KEY: key.toString('base64') });
+  t.after(() => {
+    delete process.env.AGENT_TEST_JOURNAL;
+    delete process.env.AGENT_TEST_KEY;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const { runner: instance, lines, count } = runner(t, { agent: block('real') }, {},
+    join(__dirname, 'fixtures', 'agent-worker-runtime.js'));
+  instance.start();
+  await until(() => count('fixture.opened') >= 3 || count('agent.failed'), 20000);
+  await instance.stop();
+  assert.ok(count('fixture.opened') >= 3, JSON.stringify(lines));
+  assert.equal(count('agent.failed'), 0, JSON.stringify(lines));
+  assert.ok(count('el hilo termino (codigo 1)') >= 2, JSON.stringify(lines));
+  // The same journal throughout (never a new one), and free once the runner stopped.
+  const owners = fs.readdirSync(directory).filter(name => name.startsWith('owner-')).length;
+  assert.ok(owners >= 3, String(owners));
+  openJournal({ directory, key, configured: true, probe: () => true }).close();
+});
+
 // D7 (T9b): NSSM's log files show accented characters broken; every agent line is ASCII.
 test('D7: every agent line is ASCII, whatever the message or the error', async t => {
   const all = [];
@@ -165,8 +208,10 @@ test('D7: every agent line is ASCII, whatever the message or the error', async t
 });
 
 // D7: agent.failed names why the agent could not be created with a fixed reason.
-test('D7: a failed creation logs folderMissing, folderUnsafe or create', async () => {
+// JD-A-106: a probe that could not decide is folderUnchecked; V1: a live owner is journalBusy.
+test('D7: a failed creation logs folderMissing, folderUnsafe, folderUnchecked, journalBusy or create', async () => {
   for (const [code, reason] of [['STORE_MISSING', 'folderMissing'], ['STORE_UNSAFE', 'folderUnsafe'],
+    ['STORE_UNCHECKED', 'folderUnchecked'], ['JOURNAL_BUSY', 'journalBusy'],
     ['STORE_UNAVAILABLE', 'create'], [undefined, 'create'], ['constructor', 'create']]) {
     const port = new EventEmitter();
     const posted = [];

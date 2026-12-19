@@ -11,8 +11,11 @@ const { parentPort, workerData } = require('node:worker_threads');
 const { createLog, toPort } = require('./log');
 
 // D7 (T9b): why the creation failed, by the windows-store.js code (runtime.js
-// gives the journal ACL probe's refusal the same STORE_UNSAFE).
-const failures = new Map([['STORE_MISSING', 'folderMissing'], ['STORE_UNSAFE', 'folderUnsafe']]);
+// gives the journal ACL probe's refusal the same STORE_UNSAFE, and a probe that
+// could not decide STORE_UNCHECKED, JD-A-106). V1: JOURNAL_BUSY, another live
+// owner (process or thread) holds the journal (journal.js). The runner retries all.
+const failures = new Map([['STORE_MISSING', 'folderMissing'], ['STORE_UNSAFE', 'folderUnsafe'],
+  ['STORE_UNCHECKED', 'folderUnchecked'], ['JOURNAL_BUSY', 'journalBusy']]);
 
 async function serve(port, config, create) {
   const logger = toPort(port);

@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const { mkdtempSync, readdirSync, readFileSync, rmSync } = fs;
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { randomBytes } = require('node:crypto');
+const { createHmac, randomBytes } = require('node:crypto');
+const { Worker } = require('node:worker_threads');
 const { simulationStore, loopbackTransport, createAgent, scriptedTransport } = require('../src/agent');
 const { openJournal } = require('../src/agent/journal');
 const { createLog } = require('../src/agent/log');
@@ -78,6 +79,43 @@ test('two simultaneous restart contenders cannot both succeed or release the win
   assert.equal(next.installationId, prior.installationId);
   assert.equal(next.result, 'simulated');
   assert.equal(next.sends, 0);
+});
+
+// V1 (JD-A-102/JD-B-101): ownership is an OS lock held for the owner's life,
+// never a PID. An unreleased owner whose PID is alive again (reused after a
+// power cut, or the service's own PID after a thread crash) does not block.
+test('V1: an unreleased owner naming a live PID does not block once its holder is gone', t => {
+  const options = sandbox(t);
+  const prior = child(options, 'idle', 1); // never closes: no release link
+  const dir = fs.realpathSync(options.directory);
+  const names = readdirSync(dir).filter(name => name.startsWith('owner-'));
+  assert.deepEqual(names, ['owner-1']);
+  const mac = createHmac('sha256', options.key).update(JSON.stringify([dir, 2, process.pid])).digest('hex');
+  fs.writeFileSync(join(dir, 'owner-2'), JSON.stringify({ pid: process.pid, mac }));
+  const next = child(options, 'idle', 2);
+  assert.equal(next.installationId, prior.installationId);
+  assert.ok(readdirSync(dir).includes('owner-3'));
+});
+
+// V1: two threads of one process never both hold the journal; the second is
+// refused while the first lives and opens once that thread died uncaught.
+test('V1: a second thread is refused with JOURNAL_BUSY while the first holds the journal', async t => {
+  const { directory, key } = sandbox(t);
+  const options = { directory, key, durable: false };
+  const holder = new Worker(`const { parentPort, workerData } = require('node:worker_threads');
+    const { openJournal } = require(workerData.module);
+    openJournal({ ...workerData.options, key: Buffer.from(workerData.key, 'hex') });
+    parentPort.postMessage('held');
+    parentPort.once('message', () => { throw Error('boom'); });`, { eval: true,
+    workerData: { module: require.resolve('../src/agent/journal'), options: { directory, durable: false }, key: key.toString('hex') } });
+  holder.on('error', () => {});
+  const exited = new Promise(resolve => holder.on('exit', resolve)); // events.once would reject on 'boom'
+  assert.equal((await once(holder, 'message'))[0], 'held');
+  assert.throws(() => openJournal(options), { code: 'JOURNAL_BUSY', message: 'Diario ocupado.' });
+  assert.deepEqual(child({ ...options, durable: false }, 'locked', 1), { blocked: true });
+  holder.postMessage('die');
+  await exited;
+  openJournal(options).close();
 });
 
 for (const [scenario, sends, last] of [

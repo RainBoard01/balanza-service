@@ -41,18 +41,27 @@ async function invoke(operation, env, value) {
 // T8a: the journal directory ACL, checked right before opening it (journal.js
 // `probe`). The rule is Assert-InstallPath of profile-store.ps1: owner SYSTEM,
 // Administrators or TrustedInstaller, no link, nobody else may write or delete.
-// Synchronous (startup only, in the agent's thread); any doubt is false.
+// Synchronous (startup only, in the agent's thread). JD-A-106: only the guard's
+// own verdicts ('install link|owner|acl', 'writable install' → exit 4) are
+// false; anything that prevents the check (no Windows, no guard, PowerShell
+// missing, timed out or failing otherwise) throws STORE_UNCHECKED, never true.
+const verdicts = "'install link','install owner','install acl','writable install'";
 function aclProbe(directory) {
-  if (process.platform !== 'win32' || typeof directory !== 'string') return false;
+  const unchecked = () => failure('Journal folder not checked', 'STORE_UNCHECKED');
+  if (process.platform !== 'win32' || typeof directory !== 'string') throw unchecked();
   const source = readFileSync(path.join(__dirname, 'profile-store.ps1'), 'utf8');
   const guard = source.match(/^function Assert-InstallPath\([^\n]+\{[\s\S]*?^\}/m)?.[0];
-  if (!guard) return false;
-  const script = `$ErrorActionPreference = 'Stop'\n${guard}\nAssert-InstallPath ([Console]::In.ReadToEnd()) $true`;
+  if (!guard) throw unchecked();
+  const script = `$ErrorActionPreference = 'Stop'\n${guard}\ntry { Assert-InstallPath ([Console]::In.ReadToEnd()) $true }\n` +
+    `catch { if ("$_" -in ${verdicts}) { exit 4 }; throw }`;
   try {
     execFileSync(shell(), encoded(script), { input: directory, timeout: 8000, windowsHide: true,
       stdio: ['pipe', 'ignore', 'ignore'] });
     return true;
-  } catch { return false; }
+  } catch (error) {
+    if (error?.status === 4 && !error.signal) return false;
+    throw unchecked();
+  }
 }
 
 // D9 (T9c): one powershell.exe per operation costs ~1.4 s on Windows

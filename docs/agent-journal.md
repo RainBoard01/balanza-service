@@ -16,12 +16,25 @@ no procesa trabajos. Tras `await agent.stop()` satisfactorio, llamar a
 `store.close()` antes de volver a abrir. Un almacén durable admite un solo agente.
 
 Usar un directorio local exclusivo del arnés, inicialmente vacío, con enlaces
-fuertes, renombrado atómico y un único espacio de PID. Cada apertura publica una
-generación inmutable mediante enlace sin reemplazo. Solo se avanza tras verificar
-el enlace de cierre de esa generación o comprobar que el PID autenticado ya no
-existe (ESRCH). PID reutilizado, permiso insuficiente o estado dudoso bloquean la
-apertura. No hay TTL, listener ni borrado de locks. El arnés elimina el directorio
-completo al terminar las pruebas, incluidas generaciones y escrituras interrumpidas.
+fuertes y renombrado atómico. **Dueño (V1):** quien abre el diario toma un
+manejador exclusivo de `owner.lock` y lo conserva hasta `close()` (macOS:
+`O_EXLOCK`, un flock; Windows: un manejador que no comparte nada,
+`UV_FS_O_EXLOCK`). El sistema lo suelta en cuanto el dueño termina, de
+cualquier forma: el proceso sale o lo matan, se corta la luz, o termina su hilo
+(Node cierra los descriptores de un worker al terminar, también por excepción,
+rechazo no manejado o falta de memoria: `trackUnmanagedFds`, que runner.js fija).
+Con el manejador tomado por otro (proceso o hilo, siempre vivo) la apertura falla
+con «Diario ocupado.» (`code: 'JOURNAL_BUSY'`); libre, ningún dueño anterior
+sigue vivo, diga lo que diga el PID de su registro: ni un PID reutilizado tras
+un corte de luz ni el PID del propio servicio tras caerse el hilo bloquean. Se
+eligió esto y no comparar la hora de arranque del proceso o del equipo porque
+no depende del reloj ni de PowerShell (Node no da la hora de inicio de otro
+PID). Linux no tiene apertura exclusiva en Node: allí el diario no abre
+(«Diario no disponible en esta plataforma.»). Cada apertura publica además una
+generación inmutable autenticada (enlace sin reemplazo) y `close()` su enlace de
+cierre antes de soltar el manejador; una generación sin cierre solo indica una
+parada no limpia. `owner.lock` y las generaciones nunca se borran. El arnés
+elimina el directorio completo al terminar las pruebas.
 
 Se escribe un temporal exclusivo, se sincroniza el archivo, se renombra en el
 mismo directorio y se sincroniza el directorio en POSIX. Windows no expone fsync
@@ -72,11 +85,11 @@ repetirla con esta.
 
 Notas de Windows que quedan para T8 (el diario es solo de simulación):
 
-- Un PID reciclado hace que la comprobación `process.kill(pid, 0)` vea vivo al
-  dueño anterior: la apertura se bloquea (falla segura, nunca dos dueños) hasta
-  que ese proceso termine. Tras una caída del servicio y un reinicio del equipo
-  puede pasar; se resuelve cerrando ese proceso o reiniciando de nuevo. No se usa
-  la hora de arranque del equipo para descartarlo porque depende del reloj local.
+- El dueño es el manejador exclusivo de `owner.lock` (V1, arriba), no el PID:
+  un PID reciclado tras un corte de luz o el hilo caído dentro del mismo
+  servicio no bloquean la apertura. Un antivirus que abre ese archivo justo al
+  arrancar se reintenta como en C6 (hasta 150 ms); si sigue, el hilo falla con
+  `journalBusy` y el runner lo reintenta (5 s a 5 min).
 - En Windows no hay dueño ni bits de permiso POSIX: un directorio configurado
   (`configured: true`) solo se abre si la sonda de ACL devuelve `true`
   (propietario SYSTEM/Administradores/TrustedInstaller, nadie más con

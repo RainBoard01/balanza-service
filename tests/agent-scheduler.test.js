@@ -541,6 +541,38 @@ for (const [name, session, patch, expected] of [
   assert.deepEqual(posts, expected === 'quarantined' ? [] : [`${id}/ack`]);
 });
 
+// JD-A-105 (X4): a simulated claim writes nothing before its reply, but a lost
+// reply or one carrying a job may hold a job: its claim is written, so the next
+// poll replays the same requestId (BE04 returns the same job, never a second one).
+for (const [name, reply] of [['a lost reply', 'lost'], ['a reply with a job, not started', 'job']]) {
+  test(`a simulated claim after ${name} is in the journal with its requestId`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'scheduler-'));
+    const journal = openJournal({ directory, key: randomBytes(32), ...durable });
+    t.after(() => {
+      journal.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const job = work(trainId);
+    const binding = { printerId: trainId, bindingGeneration: 1, serial: 'SIM-001', nativeId: 'sim:1', sessionGeneration: 1, sequence: 1 };
+    const sent = [];
+    let checks = 0;
+    const result = await processAttempt({ env: 'training', origin: training, printerId: trainId, journal, registration,
+      bindings: () => new Map([[trainId, binding]]), adapter: createSimulator({ devices: [first] }), simulated: true,
+      uuid: value => /^[a-f\d-]{36}$/.test(value), json: response => response.json(), canStart: () => checks++ === 0,
+      post: async (route, fields) => {
+        sent.push({ route, requestId: fields.requestId });
+        if (reply === 'lost') throw Error('reply lost');
+        return Response.json(job.claim.body);
+      } });
+    assert.equal(result, 'pending');
+    assert.deepEqual(sent.map(row => row.route), ['claim']);
+    const record = journal.pending('training', trainId);
+    assert.equal(record?.phase, 'claim');
+    assert.equal(record.requestId, sent[0].requestId);
+    assert.equal(record.simulated, true);
+  });
+}
+
 test('restarts cannot hide an uncertain serial by changing printer UUID or omitting production', async t => {
   const open = setup(t);
   const initial = await open({ prod: work(printerId), faults: ['partial'] });

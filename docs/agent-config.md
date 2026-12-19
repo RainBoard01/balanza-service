@@ -140,7 +140,10 @@ la API lo envíe, la barrera queda cerrada: nunca abierta.
   (`aclProbe`, `Assert-InstallPath` de `profile-store.ps1`) devuelva `true`
   justo antes de abrir: sin enlaces ni reparse points, propietario SYSTEM,
   Administradores o TrustedInstaller y nadie más con escritura, borrado o cambio
-  de permisos. Si no, «Diario simulado inválido.» y no se toca el directorio. En
+  de permisos. Si no, «Diario simulado inválido.» y no se toca el directorio.
+  JD-A-106: solo el veredicto de la guarda (salida 4) cuenta como inseguro
+  (`STORE_UNSAFE`); si PowerShell no arranca, no responde en 8 s o falla de otro
+  modo, o falta la guarda, la sonda no pudo comprobar (`STORE_UNCHECKED`). En
   POSIX siguen las reglas de siempre (propietario el proceso, sin permisos de
   grupo ni otros).
 - El instalador crea `%ProgramData%\TrazamarAgent` (SYSTEM y Administradores,
@@ -171,7 +174,10 @@ cambia en el servicio y la lectura de la balanza no se toca (D01).
   balanza.
 - Si la creación falla (`[agente] agent.failed reason=<motivo>`: `folderMissing`
   falta `%ProgramData%\TrazamarAgent`, `folderUnsafe` esa carpeta o su
-  `journal` no tienen los permisos seguros, `create` cualquier otra causa) o el hilo
+  `journal` no tienen los permisos seguros, `folderUnchecked` no se pudieron
+  comprobar esos permisos, `journalBusy` otro dueño vivo, proceso o hilo, tiene
+  el diario abierto (un dueño muerto nunca da este motivo), `create` cualquier
+  otra causa) o el hilo
   termina solo, se registra (nunca el texto del error) y se vuelve a crear a
   los 5 s, duplicando la espera hasta 5 min; un hilo que funcionó al menos 60 s
   empieza otra vez en 5 s.

@@ -60,7 +60,9 @@ function createRunner({ config, logger, filename = path.join(__dirname, 'worker.
     if (stopping) return;
     let current;
     try {
-      current = new Worker(filename, { workerData: { config: block } });
+      // V1: the thread's journal lock is an fs descriptor; Node closes it when
+      // the thread ends, however it ends, so a restart can open the journal.
+      current = new Worker(filename, { workerData: { config: block }, trackUnmanagedFds: true });
     } catch {
       restart('sin hilo');
       return;

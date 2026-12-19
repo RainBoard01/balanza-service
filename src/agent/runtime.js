@@ -19,17 +19,20 @@ async function createRuntime({ config, env = process.env, logger, store = window
   // openJournal refuses anything but 32 bytes.
   const secret = Buffer.from(typeof encoded === 'string' ? encoded : '', 'base64');
   let journal;
-  // D7 (T9b): a folder the ACL probe refused is reported as unsafe (worker.js).
-  let refused = false;
+  // D7 (T9b): a folder the ACL probe refused (false) is reported as unsafe;
+  // JD-A-106: a probe that could not decide (threw, anything but a boolean) as
+  // unchecked, which is retried and never calls for renaming the folder (worker.js).
+  let verdict;
   const checked = dir => {
-    refused = true;
-    refused = probe(dir) !== true;
-    return !refused;
+    verdict = 'STORE_UNCHECKED';
+    const result = probe(dir);
+    verdict = result === true ? undefined : result === false ? 'STORE_UNSAFE' : 'STORE_UNCHECKED';
+    return result === true;
   };
   try {
     journal = openJournal({ directory, key: secret, configured: true, platform, probe: checked });
   } catch (error) {
-    if (refused) throw Object.assign(Error('Journal folder unsafe'), { code: 'STORE_UNSAFE' });
+    if (verdict) throw Object.assign(Error('Journal folder not usable'), { code: verdict });
     throw error;
   } finally { secret.fill(0); }
   try {

@@ -67,12 +67,14 @@ const discover = sequence => ({ body: { sessionGeneration: 1, sequence,
   devices: [{ nativeId: 'sim:1', printerId, bindingGeneration: 1 }] } });
 
 async function runtime(t, { beats, config = valid, events = [], extra = {} } = {}) {
+  // V1: on Windows the open journal's lock file cannot be removed; close before the directory goes.
+  let agent;
+  t.after(async () => { if (agent) { await agent.stop(); agent.close(); } });
   const directory = privateDirectory(t);
   const request = scriptedTransport({ [origin]: { agentToken, heartbeat: beats,
     discover: [1, 2, 3, 4].map(discover), ...work(), ...extra } });
   const store = windowsDouble(directory);
-  const agent = await createRuntime({ config, store, request, probe, logger: entry => events.push(entry) });
-  t.after(async () => { await agent.stop(); agent.close(); });
+  agent = await createRuntime({ config, store, request, probe, logger: entry => events.push(entry) });
   const routes = () => request.history().map(row => row.url.split('/').pop());
   return { agent, routes, events, directory, store };
 }
@@ -231,11 +233,14 @@ test('runtime: an invalid config or sealed key opens nothing', async t => {
 });
 
 // D7 (T9b): a journal folder refused by the ACL probe is reported as unsafe (agent.failed reason=folderUnsafe).
-test('runtime: a journal folder the ACL probe refuses fails with STORE_UNSAFE; other failures carry no code', async t => {
+// JD-A-106: a probe that could not decide (threw, or no boolean) is unchecked (reason=folderUnchecked).
+test('runtime: a journal folder the ACL probe refuses fails with STORE_UNSAFE, an undecided probe with STORE_UNCHECKED; other failures carry no code', async t => {
   const directory = privateDirectory(t);
-  for (const refuse of [() => false, () => { throw Error('acl'); }]) {
+  for (const [refuse, code] of [[() => false, 'STORE_UNSAFE'], [() => { throw Error('acl'); }, 'STORE_UNCHECKED'],
+    [() => { throw Object.assign(Error('timeout'), { code: 'STORE_UNCHECKED' }); }, 'STORE_UNCHECKED'],
+    [() => 'true', 'STORE_UNCHECKED'], [() => undefined, 'STORE_UNCHECKED']]) {
     await assert.rejects(createRuntime({ config: valid, store: windowsDouble(directory), request: scriptedTransport({}),
-      platform: 'win32', probe: refuse }), { code: 'STORE_UNSAFE' });
+      platform: 'win32', probe: refuse }), { code });
   }
   await assert.rejects(createRuntime({ config: valid, store: windowsDouble(directory, randomBytes(31).toString('base64')),
     request: scriptedTransport({}), platform: 'win32', probe: () => true }), error => error.code === undefined);

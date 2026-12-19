@@ -55,10 +55,42 @@ function temporary(dir, data) {
   return path;
 }
 
-// Generations are never removed or reused. Even a contender suspended after
-// observing a dead PID must win the same no-replace link as every other peer.
-// Closing publishes a second link to *our* generation, never unlinks a lock.
+// V1 (JD-A-102/JD-B-101): the owner holds an exclusive handle on `owner.lock`
+// for its whole life (macOS O_EXLOCK, a flock; Windows a handle that shares
+// nothing). The OS drops it whenever the owner ends: process exit or kill, power
+// cut, or the end of its worker thread, even an abnormal one (Node closes the
+// thread's fs descriptors, `trackUnmanagedFds`, runner.js). So a held lock is
+// a live owner, process or thread (JOURNAL_BUSY), and a free one proves every
+// earlier owner gone, whatever PID its record names: neither a PID reused after
+// a power cut nor the service's own PID after a thread crash blocks. Other
+// platforms (Linux) offer no exclusive open in Node: the journal does not open.
+const exclusive = { darwin: 0x20 /* O_EXLOCK */ | fs.constants.O_NONBLOCK,
+  win32: 0x10000000 /* UV_FS_O_EXLOCK */ }[process.platform];
+function lock(dir) {
+  if (exclusive === undefined) throw Error('Diario no disponible en esta plataforma.');
+  try {
+    return persist(() => fs.openSync(join(dir, 'owner.lock'), fs.constants.O_RDWR | fs.constants.O_CREAT | exclusive, 0o600));
+  } catch (error) {
+    if (['EAGAIN', 'EWOULDBLOCK', 'EBUSY'].includes(error?.code)) {
+      throw Object.assign(Error('Diario ocupado.'), { code: 'JOURNAL_BUSY' });
+    }
+    throw error;
+  }
+}
+
+// Generations are never removed or reused; the lock file is never deleted.
+// Closing publishes a second link to *our* generation, then drops the lock.
 function acquire(dir, key) {
+  const handle = lock(dir);
+  try {
+    return publish(dir, key, handle);
+  } catch (error) {
+    fs.closeSync(handle);
+    throw error;
+  }
+}
+
+function publish(dir, key, handle) {
   const entries = fs.readdirSync(dir);
   let generation = 0;
   for (const entry of entries) {
@@ -80,20 +112,11 @@ function acquire(dir, key) {
       throw Error('Propietario inválido.');
     }
     const released = fs.lstatSync(join(dir, `released-${generation}`), { bigint: true, throwIfNoEntry: false });
-    if (released) {
-      if (!released.isFile() || released.dev !== owner.dev || released.ino !== owner.ino) {
-        throw Error('Cierre inválido.');
-      }
-    } else {
-      try {
-        process.kill(pid, 0);
-        throw Error('Diario ocupado.');
-      } catch (error) {
-        // A live/reused PID, access denial or any ambiguous result blocks IO.
-        if (error.code !== 'ESRCH') throw error;
-      }
+    // Without its release link the owner ended uncleanly; the lock proves it gone.
+    if (released && (!released.isFile() || released.dev !== owner.dev || released.ino !== owner.ino)) {
+      throw Error('Cierre inválido.');
     }
-  } else if (entries.some(name => !name.startsWith('.writing-'))) {
+  } else if (entries.some(name => !name.startsWith('.writing-') && name !== 'owner.lock')) {
     throw Error('Directorio de simulación no vacío.');
   }
   const next = generation + 1;
@@ -102,7 +125,9 @@ function acquire(dir, key) {
   try { fs.linkSync(candidate, path); } finally { fs.unlinkSync(candidate); }
   return {
     first: !generation,
-    release() { fs.linkSync(path, join(dir, `released-${next}`)); },
+    release() {
+      try { fs.linkSync(path, join(dir, `released-${next}`)); } finally { fs.closeSync(handle); }
+    },
   };
 }
 
