@@ -21,7 +21,7 @@ test('the launcher ships in the protected root next to the helper it verifies', 
 test('«Configurar» and «Reiniciar Servicio» shortcuts run the launcher, never config.json or the restart script directly', () => {
 	const icons = iss.split('[Icons]')[1].split(/^\[/m)[0].split(/\r?\n/).filter(line => line.startsWith('Name:'));
 	const shortcut = name => icons.find(line => line.startsWith('Name: "{group}\\' + name));
-	for (const [name, action] of [['Configurar {#MyAppName}', 'Configurar'], ['Reiniciar Servicio', 'Reiniciar']]) {
+	for (const [name, action] of [['Configurar {#MyAppName}', 'Configurar'], ['Reiniciar Servicio', 'Reiniciar'], ['Vincular agente de impresion', 'Vincular']]) {
 		const line = shortcut(name);
 		assert.ok(line, name);
 		assert.ok(line.includes('Filename: "{sys}\\WindowsPowerShell\\v1.0\\powershell.exe"'), line);
@@ -51,7 +51,7 @@ test('a manifest line as the installer writes it (lowercase compiled hash) is ac
 
 test('the launcher verifies, then elevates through an adapter; its decisions never touch processes, files or the console', () => {
 	const source = launcher();
-	assert.match(source, /param\(\[ValidateSet\('Configurar','Reiniciar'\)\]\[string\]\$Accion\)/);
+	assert.match(source, /param\(\[ValidateSet\('Configurar','Reiniciar','Vincular'\)\]\[string\]\$Accion\)/);
 	const decisions = blockOf(source, 'launcher decisions');
 	assert.doesNotMatch(decisions, /Start-Process|Get-FileHash|Get-Content|Read-Host|Write-Host|& /i);
 	const adapters = blockOf(source, 'launcher adapters');
@@ -84,4 +84,23 @@ test('docs describe the launcher design and the one-page support procedure', () 
 	const support = doc('soporte-instalador.md');
 	for (const text of ['Código 35', 'Código 42', 'Código 44', '.old-<guid>', 'intent.txt', 'committed', 'dir /AL /S', 'sc config BalanzaService start= disabled', 'lanzador-manifiesto.txt']) assert.ok(support.includes(text), text);
 	assert.ok(support.split(/\r?\n/).length <= 70, 'one page');
+});
+
+test('T8b: «Vincular» verifies the helper hash before elevating its Link phase; the code is typed only in the elevated window', () => {
+	const decisions = blockOf(launcher(), 'launcher decisions');
+	const link = decisions.match(/'Vincular' \{[\s\S]+?\n        \}\n/)[0];
+	assert.ok(link.indexOf("Test-Original $Root 'service-lifecycle.ps1'") < link.indexOf('Start-Elevated'), 'hash before elevation');
+	assert.match(link, /-Phase Link -Root/);
+	assert.doesNotMatch(link, /NonInteractive|Read-Host|code \+|\$Codigo/);
+	assert.match(link, /Start-Elevated \$PowerShellExe \$arguments -Wait -Visible/);
+	assert.match(blockOf(launcher(), 'launcher adapters'), /\[switch\]\$Visible[\s\S]+-WindowStyle \$\(if \(\$Visible\) \{ 'Normal' \} else \{ 'Hidden' \}\)/);
+	const lifecycle = read('service-lifecycle.ps1');
+	assert.match(lifecycle, /ValidateSet\('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback','Link'\)/);
+	assert.match(lifecycle, /function Read-LinkCode \{\s+\$secure = Read-Host '[^']+' -AsSecureString/);
+	const link2 = blockOf(lifecycle, 'lifecycle decisions').match(/function Invoke-Link[\s\S]+?\n\}\n/)[0];
+	assert.doesNotMatch(link2, /Write-LifecycleLog|Stop-Lifecycle \d+ [^\n]*\$code/);
+	assert.match(link2, /'\^\[0-9\]\{8\}\\z'/);
+	assert.match(lifecycle, /SetSecurityDescriptorSddlForm\('O:BAD:PAI\(A;;FA;;;SY\)\(A;;FA;;;BA\)'\)[\s\S]+FileMode\]::CreateNew[\s\S]+\[IO\.File\]::Move\(\$temp/);
+	const support = doc('soporte-instalador.md');
+	for (const text of ['Vincular agente de impresion', 'production.inbox', 'training.inbox', 'Código 52']) assert.ok(support.includes(text), text);
 });

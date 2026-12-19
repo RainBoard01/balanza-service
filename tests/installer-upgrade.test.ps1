@@ -95,7 +95,23 @@ function Stop-ServiceForRollback { Record 'rollback-stop' }
 function Disable-ServiceStart { Record 'disable'; $script:startMode = 'Disabled' }
 function Enable-ServiceStart { Record 'enable'; $script:startMode = 'Auto' }
 function Read-ServiceStartMode { $script:startMode }
+function Read-AgentConfig($Root) { Record 'config-read'; if ($script:agentConfigFails) { throw 'unreadable' }; $script:agentConfig }
+function Read-LinkProfile { $script:linkProfile }
+function Read-LinkCode { Record 'ask-code'; $script:linkCode }
+function Test-LinkPending($Env) { $script:pendingLinks -contains $Env }
+function Publish-LinkCode($Env, $Origin, $Code) {
+    if ($script:publishRace) { $script:pendingLinks += $Env }   # another delivery landed first
+    Record 'publish-code'
+    $script:published = @($Env, $Origin, $Code)
+}
+function Read-AgentRoot { if ($script:agentUnreadable) { throw 'Denied' }; $script:agentEntry }
+function New-AgentRoot {
+    Record 'agent-create'
+    if ($script:agentSquat) { $script:agentEntry = $script:agentSquat; throw 'create failed 183' }
+    $script:agentEntry = $agentSafe
+}
 function Invoke-Nssm {
+    $script:nssm += ($args -join ' ')
     Record $args[0]
     if ($args[0] -eq 'remove' -and !$script:pending) { $script:code = $script:afterRemove }
 }
@@ -142,6 +158,12 @@ $safe = @($trusted, $admins, $users)
 $safeTree = @((Entry 'S-1-5-32-544' $safe 'Install' 16 'C:\Scale'), (Entry 'S-1-5-32-544' $safe 'Logs' 16 'C:\Scale\logs'))
 # Real station: authenticated users inherit Modify on the root and every child.
 $unsafeTree = @((Entry 'S-1-5-32-544' @($trusted, $admins, (Rule 'S-1-5-11' $Modify)) 'Install' 16 'C:\Scale'))
+# What Read-AgentRoot reports; InheritanceFlags 3 = ContainerInherit and ObjectInherit.
+function AgentRule($sid, $type = 'Allow', $inherit = 3) { @{ IdentityReference = @{ Value = $sid }; AccessControlType = $type; InheritanceFlags = $inherit } }
+function AgentEntry($owner = 'S-1-5-32-544', $rules = @((AgentRule 'S-1-5-18'), (AgentRule 'S-1-5-32-544')), $protected = $true, $reparse = $false, $container = $true) {
+    [pscustomobject]@{ Container = $container; Reparse = $reparse; Owner = $owner; Protected = $protected; Rules = $rules }
+}
+$agentSafe = AgentEntry
 function Reset-State {
     $script:code = 0; $script:codeQueue = @(); $script:status = 'Running'; $script:fail = @(); $script:failOnce = @(); $script:unsafeBackup = $false; $script:failWith = $null
     $script:links = @(); $script:hardLinks = @(); $script:hardUnreadable = $false; $script:denied = $false; $script:unreadableTree = $false; $script:stillUnsafe = $false
@@ -152,6 +174,9 @@ function Reset-State {
     $script:squat = $false; $script:configFail = $false; $script:configText = '{"server":{"port":1337}}'; $script:treeSid = $null
     $script:paths = @{ ImagePath = '"C:\Scale\nssm.exe"'; Application = 'C:\Scale\node.exe'; AppDirectory = 'C:\Scale\app'; ObjectName = 'LocalSystem' }
     $script:tree = $unsafeTree
+    $script:agentEntry = $agentSafe; $script:agentSquat = $null; $script:agentUnreadable = $false; $script:nssm = @()
+    $script:agentConfig = [pscustomobject]@{ agent = [pscustomobject]@{ enabled = $true; origins = [pscustomobject]@{ production = 'https://staging.example.com' } } }
+    $script:agentConfigFails = $false; $script:linkProfile = '1'; $script:linkCode = '01234567'; $script:pendingLinks = @(); $script:publishRace = $false; $script:published = $null
 }
 # A root the helper created: marker present and the tree safe, so Prepare upgrades in place.
 function Set-Marked { $script:state['marker.txt'] = @('1|100', 'C:\Scale'); $script:tree = $safeTree }
@@ -327,9 +352,9 @@ if ($logLines -notcontains 'START failed Simulated failure') { throw "start deta
 Reset-State; Set-Interrupted $false; $moveResult = 5; $fail = 'disable'; Check Prepare 44 'bverify,stop,stopped,move-back,move-back,disable'
 if ($startMode -ne 'Auto' -or $logLines[-1] -notmatch 'start NOT disabled \(DISABLE FAILED\)$') { throw "44 line: $($logLines[-1])" }
 # Upgrade re-enable: no identity read while start is enabled; one read, against the marker's FileId, when it is disabled.
-Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Upgrade 0 'verify,start,running,health,write-intent,write-intent'
+Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Upgrade 0 'verify,set,set,set,start,running,health,write-intent,write-intent'
 if ($identityReads) { throw "identity read on a healthy upgrade: $identityReads" }
-Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; Check Upgrade 0 'verify,enable,start,running,health,write-intent,write-intent'
+Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; Check Upgrade 0 'verify,enable,set,set,set,start,running,health,write-intent,write-intent'
 if ($identityReads -ne 1) { throw "identity reads: $identityReads" }
 Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; $state['marker.txt'] = @('1|999', 'C:\Scale')
 Check Upgrade 29 "verify,rollback-stop,move-new,move-back,enable,$undone,start,running"
@@ -358,13 +383,81 @@ Reset-State; $code = 1060; $rootState = 'Empty'; Check Prepare 10 'bverify,delet
 Reset-State; $code = 1060; $rootState = 'Empty'; $fail = 'delete-empty'; Check Prepare 28 'bverify,delete-empty'
 Reset-State; $code = 1060; $rootState = 'NonEmpty'; Check Prepare 28 'bverify'
 Reset-State; $code = 1060; $links = @('C:\Scale'); Check Prepare 21 ''
-Reset-State; $code = 1060; $tree = $safeTree; Check Fresh 0 ('verify,install,' + ((1..9 | ForEach-Object { 'set' }) -join ',') + ',start,running')
+Reset-State; $code = 1060; $tree = $safeTree; Check Fresh 0 ('verify,install,' + ((1..12 | ForEach-Object { 'set' }) -join ',') + ',start,running')
 Reset-State; $code = 1060; Check Fresh 20 'verify'
 Reset-State; $tree = $safeTree; Check Fresh 23 ''
 
+# ---- T8b: the 20 s stop window and the agent folder, in Fresh and in Upgrade; neither changes an exit code ----
+$stopCalls = 'set BalanzaService AppStopMethodConsole 20000|set BalanzaService AppStopMethodWindow 20000|set BalanzaService AppStopMethodThreads 20000'
+function Assert-StopWindow { $set = @($script:nssm | Where-Object { $_ -like 'set BalanzaService AppStopMethod*' }) -join '|'; if ($set -ne $stopCalls) { throw "stop window: $set" } }
+$freshSets = (1..9 | ForEach-Object { 'set' }) -join ','
+Reset-State; $code = 1060; $tree = $safeTree; $agentEntry = $null; Check Fresh 0 "verify,install,$freshSets,agent-create,set,set,set,start,running"; Assert-StopWindow
+if ($logLines.Count) { throw "agent folder log: $logLines" }
+Reset-State; $code = 1060; $tree = $safeTree; Check Fresh 0 "verify,install,$freshSets,set,set,set,start,running"; Assert-StopWindow
+Reset-State; $tree = $safeTree; $agentEntry = $null; Check Upgrade 0 'verify,agent-create,set,set,set,start,running,health'; Assert-StopWindow
+Reset-State; $tree = $safeTree; Check Upgrade 0 'verify,set,set,set,start,running,health'; Assert-StopWindow   # existing protected folder kept as is
+if ($logLines.Count) { throw "agent folder log: $logLines" }
+# Never adopted, changed or fatal: what profile-store would refuse is only logged (the agent then fails closed).
+$svcUser = 'S-1-5-21-1-2-3-1001'
+$badAgents = @((AgentEntry $svcUser), (AgentEntry 'S-1-5-32-545'), (AgentEntry 'S-1-5-32-544' @((AgentRule 'S-1-5-18'), (AgentRule 'S-1-5-32-545' 'Allow' 0))),
+    (AgentEntry 'S-1-5-32-544' @((AgentRule 'S-1-5-18'), (AgentRule 'S-1-5-11' 'Deny'))), (AgentEntry 'S-1-5-32-544' @((AgentRule 'S-1-5-18' 'Allow' 1))),
+    (AgentEntry 'S-1-5-32-544' @()), (AgentEntry -protected $false), (AgentEntry -reparse $true), (AgentEntry -container $false))
+foreach ($bad in $badAgents) {
+    if (Test-AgentRoot $bad) { throw "unsafe agent folder accepted: $($bad | ConvertTo-Json -Depth 4 -Compress)" }
+    Reset-State; $tree = $safeTree; $agentEntry = $bad; Check Upgrade 0 'verify,set,set,set,start,running,health'
+    if ($logLines -notcontains 'AGENT folder TrazamarAgent not safe, left untouched') { throw "unsafe agent folder not logged: $logLines" }
+}
+if (!(Test-AgentRoot $agentSafe) -or !(Test-AgentRoot (AgentEntry 'S-1-5-18' @((AgentRule 'S-1-5-18' 'Allow' 2))))) { throw 'safe agent folder refused' }
+Reset-State; $code = 1060; $tree = $safeTree; $agentEntry = $null; $agentSquat = AgentEntry $svcUser    # created by someone else first (183)
+Check Fresh 0 "verify,install,$freshSets,agent-create,set,set,set,start,running"
+if ($logLines -notcontains 'AGENT folder TrazamarAgent not safe, left untouched') { throw "squat not logged: $logLines" }
+Reset-State; $tree = $safeTree; $agentEntry = $null; $fail = 'agent-create'; Check Upgrade 0 'verify,agent-create,set,set,set,start,running,health'
+if ($logLines -notcontains 'AGENT folder TrazamarAgent not created: Simulated failure') { throw "create failure: $logLines" }
+Reset-State; $tree = $safeTree; $agentUnreadable = $true; Check Upgrade 0 'verify,set,set,set,start,running,health'
+if ($logLines -notcontains 'AGENT folder TrazamarAgent not created: Denied') { throw "unreadable: $logLines" }
+# A stop window that cannot be set rolls the upgrade back like any failure before the start (29).
+Reset-State; Set-Marked; $failOnce = @('set'); Check Upgrade 29 'verify,set,rollback-stop,verify,restore-files,start,running'
+
+# ---- T8b link helper (Link phase, run elevated by lanzador.ps1 -Accion Vincular): verify like Restart, deliver once, restart ----
+function Assert-CodeNotLogged { if (($script:logLines -join "`n") -match '01234567|7654321') { throw "code logged: $logLines" } }
+$linked = 'verify,config-read,ask-code,publish-code,stop,stopped,start,running'
+Reset-State; $tree = $safeTree; Check Link 0 $linked
+if (($published -join '|') -ne 'production|https://staging.example.com|01234567') { throw "published: $published" }
+Assert-CodeNotLogged
+Reset-State; $tree = $safeTree; $status = 'Stopped'; Check Link 0 'verify,config-read,ask-code,publish-code,stopped,start,running'
+Reset-State; $tree = $safeTree; $linkProfile = '2'; $agentConfig.agent.origins | Add-Member training 'https://training.example.com'
+Check Link 0 $linked
+if (($published -join '|') -ne 'training|https://training.example.com|01234567') { throw "published: $published" }
+# Agent not enabled (absent, false, a string) or no origin for the chosen profile: 51, nothing asked, written or restarted.
+foreach ($config in @([pscustomobject]@{}, [pscustomobject]@{ agent = [pscustomobject]@{ enabled = $false; origins = $agentConfig.agent.origins } },
+        [pscustomobject]@{ agent = [pscustomobject]@{ enabled = 'true'; origins = $agentConfig.agent.origins } })) {
+    Reset-State; $tree = $safeTree; $agentConfig = $config; Check Link 51 'verify,config-read'
+}
+Reset-State; $tree = $safeTree; $agentConfigFails = $true; Check Link 51 'verify,config-read'
+foreach ($origin in $null, '', "https://staging.example.com`n", 'http://staging.example.com', 'https://staging.example.com/api', 'https://a b', 7) {
+    Reset-State; $tree = $safeTree; $agentConfig.agent.origins.production = $origin; Check Link 51 'verify,config-read'
+}
+Reset-State; $tree = $safeTree; $linkProfile = '2'; Check Link 51 'verify,config-read'    # no training origin configured
+foreach ($choice in '3', '', $null, ' 1', 'produccion') { Reset-State; $tree = $safeTree; $linkProfile = $choice; Check Link 50 'verify,config-read' }
+# The agent folder must be the protected one; a pending delivery is never overwritten (the code is not even asked).
+Reset-State; $tree = $safeTree; $agentEntry = $null; Check Link 53 'verify,config-read'
+Reset-State; $tree = $safeTree; $agentEntry = AgentEntry $svcUser; Check Link 53 'verify,config-read'
+Reset-State; $tree = $safeTree; $pendingLinks = @('production'); Check Link 52 'verify,config-read'
+# Only exactly eight ASCII digits; the code never reaches the log, whatever was typed.
+foreach ($bad in '7654321', '076543210', '7654321a', ' 76543210', '76543210 ', "76543210`n", ([string][char]0x0661 * 8), '', $null) {
+    Reset-State; $tree = $safeTree; $linkCode = $bad; Check Link 50 'verify,config-read,ask-code'; Assert-CodeNotLogged
+}
+Reset-State; $tree = $safeTree; $fail = 'publish-code'; Check Link 54 'verify,config-read,ask-code,publish-code'; Assert-CodeNotLogged
+Reset-State; $tree = $safeTree; $fail = 'publish-code'; $publishRace = $true; Check Link 52 'verify,config-read,ask-code,publish-code'
+# Verified like Restart before anything is asked; a failed restart keeps the delivery and returns its code.
+Reset-State; Check Link 20 'verify'
+Reset-State; $code = 1060; Check Link 23 ''
+Reset-State; $tree = $safeTree; $fail = 'start'; Check Link failure 'verify,config-read,ask-code,publish-code,stop,stopped,start'
+if (!$published) { throw 'delivery lost on a failed restart' }
+
 # ---- Other phases with a registered service verify the tree and never change it ----
 Reset-State; $tree = $safeTree
-Check Upgrade 0 'verify,start,running,health'
+Check Upgrade 0 'verify,set,set,set,start,running,health'
 Check Restart 0 'verify,stop,stopped,start,running'
 Check Uninstall 0 'verify,stop,stopped,remove'
 $code = 0; $status = 'Stopped'; Check Restart 0 'verify,stopped,start,running'
@@ -374,14 +467,14 @@ Reset-State; $hardUnreadable = $true; Check Restart 21 ''
 Reset-State; $code = 1060; $hardLinks = @('C:\Scale\x'); Check Prepare 21 ''
 # A failed start restores the previous version, starts it and confirms Running (29); otherwise 30. In place only for a marked root.
 $restored = 'rollback-stop,verify,restore-files,start,running'
-Reset-State; Set-Marked; $failOnce = @('start'); Check Upgrade 29 "verify,start,$restored"
-Reset-State; Set-Marked; $failOnce = @('running'); Check Upgrade 29 "verify,start,running,$restored"
-Reset-State; Set-Marked; $fail = 'start'; Check Upgrade 40 'verify,start,rollback-stop,verify,restore-files,start'
-Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'restore-files'; Check Upgrade 30 'verify,start,rollback-stop,verify,restore-files,disable'
-Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'rollback-stop'; Check Upgrade 30 'verify,start,rollback-stop,disable'
-Reset-State; $tree = $safeTree; $failOnce = @('start'); Check Upgrade 30 'verify,start,rollback-stop,disable'   # unmarked root: never copy into it
+Reset-State; Set-Marked; $failOnce = @('start'); Check Upgrade 29 "verify,set,set,set,start,$restored"
+Reset-State; Set-Marked; $failOnce = @('running'); Check Upgrade 29 "verify,set,set,set,start,running,$restored"
+Reset-State; Set-Marked; $fail = 'start'; Check Upgrade 40 'verify,set,set,set,start,rollback-stop,verify,restore-files,start'
+Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'restore-files'; Check Upgrade 30 'verify,set,set,set,start,rollback-stop,verify,restore-files,disable'
+Reset-State; Set-Marked; $failOnce = @('start'); $fail = 'rollback-stop'; Check Upgrade 30 'verify,set,set,set,start,rollback-stop,disable'
+Reset-State; $tree = $safeTree; $failOnce = @('start'); Check Upgrade 30 'verify,set,set,set,start,rollback-stop,disable'   # unmarked root: never copy into it
 Reset-State; $tree = $safeTree; $fail = 'start'; Check Restart failure 'verify,stop,stopped,start'
-Reset-State; Set-Marked; $fail = 'running'; Check Upgrade 40 'verify,start,running,rollback-stop,verify,restore-files,start,running'
+Reset-State; Set-Marked; $fail = 'running'; Check Upgrade 40 'verify,set,set,set,start,running,rollback-stop,verify,restore-files,start,running'
 if ($startMode -ne 'Auto') { throw 'R4-001: start mode changed' }
 Reset-State; $tree = $safeTree; $fail = 'remove'; Check Uninstall failure 'verify,stop,stopped,remove'
 # After nssm remove: 1060 or 1072 is removed; exit 0 with Stopped is a removal still pending, retried within a budget.
@@ -395,38 +488,38 @@ if ($logLines[-1] -ne 'service marked for deletion') { throw "log line: $($logLi
 Reset-State; $tree = $safeTree; $afterRemove = 5; Check Uninstall 23 'verify,stop,stopped,remove'
 
 # ---- Migrated upgrade: healthy commits the intent; unhealthy undoes the migration by rename ----
-Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Upgrade 0 'verify,start,running,health,write-intent,write-intent'
+Reset-State; Set-Interrupted $true; $tree = $safeTree; Check Upgrade 0 'verify,set,set,set,start,running,health,write-intent,write-intent'
 if ($state['intent.txt'][3] -ne 'committed' -or ($phases -join ',') -ne 'healthy,committed') { throw "phases: $phases" }
 # N1: a start mode left disabled is re-enabled right before the start, only once the marker proves the root ours.
-Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; Check Upgrade 0 'verify,enable,start,running,health,write-intent,write-intent'
-Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; $state.Remove('marker.txt'); Check Upgrade 0 'verify,start,running,health,write-intent,write-intent'
+Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; Check Upgrade 0 'verify,enable,set,set,set,start,running,health,write-intent,write-intent'
+Reset-State; Set-Interrupted $true; $tree = $safeTree; $startMode = 'Disabled'; $state.Remove('marker.txt'); Check Upgrade 0 'verify,set,set,set,start,running,health,write-intent,write-intent'
 # N2: unhealthy with .old missing keeps the marked new root: 41, never 29.
 Reset-State; Set-Interrupted $true; $nodes.Remove("C:\Scale.old-$g"); $tree = $safeTree; $HealthSamples = 2; $health = @((Sample), (Sample 'Running' '11:2'))
-Check Upgrade 41 'verify,start,running,health,health,rollback-stop,write-intent,start,running'
+Check Upgrade 41 'verify,set,set,set,start,running,health,health,rollback-stop,write-intent,start,running'
 Reset-State; Set-Interrupted $true; $tree = $safeTree; $HealthSamples = 2; $health = @((Sample), (Sample 'Running' '11:2'))
-Check Upgrade 29 "verify,start,running,health,health,rollback-stop,move-new,move-back,$undone,start,running"
+Check Upgrade 29 "verify,set,set,set,start,running,health,health,rollback-stop,move-new,move-back,$undone,start,running"
 Reset-State; Set-Interrupted $true; $tree = $safeTree; $fail = 'write-intent'
-Check Upgrade 29 "verify,start,running,health,write-intent,rollback-stop,move-new,move-back,$undone,start,running"
+Check Upgrade 29 "verify,set,set,set,start,running,health,write-intent,rollback-stop,move-new,move-back,$undone,start,running"
 
 # ---- Application health after Confirm-Running: a crash loop or a dead port rolls back (29, or 30 if that fails) ----
 $rolledBack = $restored
-Reset-State; Set-Marked; $HealthSamples = 3; Check Upgrade 0 'verify,start,running,health,health,health'
-Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample 'Running' $null $false), (Sample), (Sample)); Check Upgrade 0 'verify,start,running,health,health,health'
+Reset-State; Set-Marked; $HealthSamples = 3; Check Upgrade 0 'verify,set,set,set,start,running,health,health,health'
+Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample 'Running' $null $false), (Sample), (Sample)); Check Upgrade 0 'verify,set,set,set,start,running,health,health,health'
 # The port must accept once within the window, not only in the last sample.
-Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample 'Running' '10:1' $false), (Sample), (Sample 'Running' '10:1' $false)); Check Upgrade 0 'verify,start,running,health,health,health'
-Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $null)); Check Upgrade 0 'verify,start,running,health,health'
+Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample 'Running' '10:1' $false), (Sample), (Sample 'Running' '10:1' $false)); Check Upgrade 0 'verify,set,set,set,start,running,health,health,health'
+Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $null)); Check Upgrade 0 'verify,set,set,set,start,running,health,health'
 Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample 'Running' '10:1'), (Sample 'Running' '11:2'), (Sample 'Running' '12:3'))
-Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+Check Upgrade 29 "verify,set,set,set,start,running,health,health,$rolledBack"
 if ($logLines -notcontains 'HEALTH child process restarted') { throw "health log: $logLines" }
-Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample), (Sample 'Running' $null), (Sample)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
-Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample), (Sample 'Stopped'), (Sample)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
-Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' $null)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
-Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $false)); Check Upgrade 29 "verify,start,running,health,health,$rolledBack"
+Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample), (Sample 'Running' $null), (Sample)); Check Upgrade 29 "verify,set,set,set,start,running,health,health,$rolledBack"
+Reset-State; Set-Marked; $HealthSamples = 3; $health = @((Sample), (Sample 'Stopped'), (Sample)); Check Upgrade 29 "verify,set,set,set,start,running,health,health,$rolledBack"
+Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' $null)); Check Upgrade 29 "verify,set,set,set,start,running,health,health,$rolledBack"
+Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample 'Running' '10:1' $false)); Check Upgrade 29 "verify,set,set,set,start,running,health,health,$rolledBack"
 if ($logLines -notcontains 'HEALTH port not listening') { throw "health log: $logLines" }
-Reset-State; Set-Marked; $fail = 'health'; Check Upgrade 29 "verify,start,running,health,$rolledBack"
+Reset-State; Set-Marked; $fail = 'health'; Check Upgrade 29 "verify,set,set,set,start,running,health,$rolledBack"
 if ($logLines -notcontains 'HEALTH probe failed Simulated failure') { throw "health log: $logLines" }
 Reset-State; Set-Marked; $HealthSamples = 2; $health = @((Sample), (Sample 'Running' '11:2')); $fail = 'restore-files'
-Check Upgrade 30 'verify,start,running,health,health,rollback-stop,verify,restore-files,disable'
+Check Upgrade 30 'verify,set,set,set,start,running,health,health,rollback-stop,verify,restore-files,disable'
 foreach ($phase in 'Upgrade', 'Restart', 'Uninstall') { Reset-State; Check $phase 20 'verify' }
 Reset-State; $links = @('C:\Scale\logs'); Check Restart 21 ''
 Reset-State; $code = 1060; Check Uninstall 0 ''

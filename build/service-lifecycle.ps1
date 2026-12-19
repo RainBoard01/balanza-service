@@ -1,4 +1,4 @@
-param([ValidateSet('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback')][string]$Phase, [string]$Root,
+param([ValidateSet('Prepare','Fresh','Upgrade','Uninstall','Restart','Rollback','Link')][string]$Phase, [string]$Root,
       [string]$LogPath = '', [string]$BackupDir = (Join-Path $env:ProgramData 'BalanzaService-backup'))
 $ErrorActionPreference = 'Stop'
 
@@ -15,6 +15,8 @@ $ErrorActionPreference = 'Stop'
 # and started), 39 installer-only (unsafe {app}), 40 previous version restored but its start was not confirmed (start stays
 # auto), 41 previous version could not be restored, the marked new root is kept, 42 undo failed while the service is still
 # running (start disabled), 43 as 41 but the service is not running, 44 as 42 but start could NOT be disabled, 1 other. 26 is retired.
+# Link (T8b): 50 cancelled or not 8 digits, 51 agent not enabled or no origin for that profile, 52 a delivery is already
+# pending, 53 agent folder missing or not safe, 54 delivery not written; after the delivery, the codes of Restart.
 # Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
@@ -449,6 +451,54 @@ function Publish-InstallBackup($Dir) {
     catch { if (Test-Path -LiteralPath $old) { Rename-Item -LiteralPath $old -NewName 'files' }; throw }
     try { if (Test-Path -LiteralPath $old) { Remove-TreeNoLinks $old } } catch { }
 }
+# T8b: the print agent's folder (credentials, journal key and journal), checked by src/agent/profile-store.ps1 (Assert-Private).
+$AgentDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'TrazamarAgent'
+# Same protected DACL as the backup folder: SYSTEM and Administrators full, nothing inherited, nothing for Users.
+function New-AgentRoot { New-ProtectedDirectory $AgentDir $BackupSddl }
+# $null when nothing has the name; otherwise what profile-store checks, read from the name itself (a link is reported, not followed).
+function Read-AgentRoot {
+    if (!(Test-Path -LiteralPath $AgentDir)) { return $null }
+    $item = Get-Item -LiteralPath $AgentDir -Force
+    $acl = $item.GetAccessControl()
+    $type = [Security.Principal.SecurityIdentifier]
+    [pscustomobject]@{
+        Container = $item.PSIsContainer
+        Reparse = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        Owner = $acl.GetOwner($type).Value
+        Protected = $acl.AreAccessRulesProtected
+        Rules = @($acl.GetAccessRules($true, $true, $type))
+    }
+}
+# T8b link helper prompts (interactive elevated window) and delivery. The code is typed without echo and only ever written
+# to the inbox file, never to a command line, transcript or log.
+function Read-AgentConfig($Root) { Get-Content -Raw -LiteralPath "$Root\app\config.json" | ConvertFrom-Json }
+function Read-LinkProfile { Read-Host 'Perfil del agente: 1 = produccion, 2 = capacitacion' }
+function Read-LinkCode {
+    $secure = Read-Host 'Codigo de vinculacion (8 digitos, no se muestra)' -AsSecureString
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer); $secure.Dispose() }
+}
+function Test-LinkPending($Env) { Test-Path -LiteralPath (Join-Path $AgentDir "$Env.inbox") }
+# docs/agent-profiles.md: { origin, code } published atomically next to the profiles, never over a pending one. The file gets
+# its own descriptor at creation (owner Administrators, protected, SYSTEM and Administrators only), as profile-store requires.
+function Publish-LinkCode($Env, $Origin, $Code) {
+    $temp = Join-Path $AgentDir ([guid]::NewGuid().ToString('N') + '.tmp')
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $security.SetSecurityDescriptorSddlForm('O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)')
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject ([ordered]@{ origin = $Origin; code = $Code })))
+    $published = $false
+    try {
+        $stream = [IO.FileStream]::new($temp, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::Write,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $security)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Move($temp, (Join-Path $AgentDir "$Env.inbox"))
+        $published = $true
+    } finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        if (!$published) { try { [IO.File]::Delete($temp) } catch { } }
+    }
+}
 function Restore-InstallFiles($Root, $Dir) {
     $source = Join-Path $Dir 'files'
     if (!(Test-Path -LiteralPath "$source\READY")) { throw 'No binary backup' }
@@ -474,6 +524,10 @@ $TrustedSids = @('S-1-5-18', $AdminSid, 'S-1-5-80-956008885-3418522649-183103804
 # everyone else reads. Applied to the root and inherited by the tree.
 $RootSddl = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
 $BackupSddl = 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+# T8b (L58): NSSM waits this long after Ctrl+C (and after WM_CLOSE and WM_QUIT) before ending node.exe, so the print agent
+# drains (15 s, cut at 18 s) and the service exits by itself (19.5 s, src/index.js). Set in Fresh and in Upgrade.
+$StopWindowMs = 20000
+$AgentSids = @('S-1-5-18', $AdminSid)
 # After Confirm-Running the service must stay Running for this many one-second samples with the same
 # child process; a configured loopback port must accept at least once within that window.
 $HealthSamples = 20
@@ -796,6 +850,49 @@ function Confirm-Healthy($Root) {
     if (!$child) { Fail-Health 'no child process' }
     if ($configured -and !$accepted) { Fail-Health 'port not listening' }
 }
+function Set-StopWindow {
+    foreach ($method in 'AppStopMethodConsole', 'AppStopMethodWindow', 'AppStopMethodThreads') {
+        Invoke-Nssm set BalanzaService $method $StopWindowMs
+    }
+}
+# What profile-store accepts for the agent folder: a real folder owned by SYSTEM or Administrators, protected DACL with
+# only those two, and an Allow rule that files inherit (ObjectInherit).
+function Test-AgentRoot($Entry) {
+    if (!$Entry -or !$Entry.Container -or $Entry.Reparse -or !$Entry.Protected -or $Entry.Owner -notin $AgentSids -or !@($Entry.Rules).Count) { return $false }
+    foreach ($rule in $Entry.Rules) { if ($rule.IdentityReference.Value -notin $AgentSids) { return $false } }
+    return [bool]@($Entry.Rules | Where-Object { $_.AccessControlType -eq 'Allow' -and ($_.InheritanceFlags -band 2) }).Count
+}
+# Created strictly (CreateDirectoryW with the DACL), never adopted or changed: an existing folder that profile-store would
+# refuse is left as it is and named in the log; the agent then fails closed and weighing is not affected. Never changes the
+# exit code. Uninstall keeps the folder (credentials and journal, docs/soporte-instalador.md).
+function Initialize-AgentRoot {
+    try {
+        $entry = Read-AgentRoot
+        if (!$entry) {
+            try { New-AgentRoot } catch { if ($_.Exception.Message -notlike '*failed 183*') { throw } }
+            $entry = Read-AgentRoot
+        }
+        if (!(Test-AgentRoot $entry)) { Write-LifecycleLog 'AGENT folder TrazamarAgent not safe, left untouched' }
+    } catch { Write-LifecycleLog "AGENT folder TrazamarAgent not created: $($_.Exception.Message)" }
+}
+# T8b (L58-4) Link phase: an administrator types the agent's linking code for one profile; it is delivered once as
+# <profile>.inbox in the protected agent folder and the caller restarts the service. Nothing is logged but the reason.
+function Invoke-Link($Root) {
+    try { $agent = (Read-AgentConfig $Root).agent } catch { Stop-Lifecycle 51 'config.json unreadable' }
+    if (!$agent -or $agent.enabled -isnot [bool] -or !$agent.enabled) { Stop-Lifecycle 51 'agent not enabled' }
+    $profileName = @{ '1' = 'production'; '2' = 'training' }[[string](Read-LinkProfile)]
+    if (!$profileName) { Stop-Lifecycle 50 'no profile chosen' }
+    $origin = $agent.origins.$profileName
+    if ($origin -isnot [string] -or $origin -cnotmatch '^https://[^\s/"\\]+\z') { Stop-Lifecycle 51 "no origin for $profileName" }
+    if (!(Test-AgentRoot (Read-AgentRoot))) { Stop-Lifecycle 53 'agent folder missing or not safe' }
+    if (Test-LinkPending $profileName) { Stop-Lifecycle 52 "$profileName delivery pending" }
+    $code = Read-LinkCode
+    try {
+        if ($code -isnot [string] -or $code -cnotmatch '^[0-9]{8}\z') { Stop-Lifecycle 50 'code is not 8 digits' }
+        try { Publish-LinkCode $profileName $origin $code }
+        catch { if (Test-LinkPending $profileName) { Stop-Lifecycle 52 "$profileName delivery pending" }; Stop-Lifecycle 54 'delivery not written' }
+    } finally { $code = $null }
+}
 function Fail-Health($Detail) {
     Write-LifecycleLog "HEALTH $Detail"
     throw 'unhealthy'
@@ -857,13 +954,14 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
             Assert-NoLinks $Root
             Assert-SafeTree $Root $sid
         }
-        if ($Phase -in 'Prepare','Uninstall','Restart') {
+        if ($Phase -eq 'Link') { Invoke-Link $Root }
+        if ($Phase -in 'Prepare','Uninstall','Restart','Link') {
             Stop-ForPhase $Phase
             if ($Phase -eq 'Uninstall') {
                 Invoke-Nssm remove BalanzaService confirm
                 Confirm-Removed
             }
-            if ($Phase -ne 'Restart') { return 0 }
+            if ($Phase -notin 'Restart','Link') { return 0 }
         }
     }
     if ($Phase -eq 'Fresh') {
@@ -877,11 +975,14 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
         Invoke-Nssm set BalanzaService AppStderr "$Root\logs\error.log"
         Invoke-Nssm set BalanzaService AppRotateFiles 1
         Invoke-Nssm set BalanzaService AppRotateBytes 1048576
+        Initialize-AgentRoot
+        Set-StopWindow
     }
     if ($Phase -eq 'Upgrade') {
         try {
             # A start mode left disabled by an earlier safe failure is re-enabled only once the root is proven ours.
             Restore-MarkedServiceStart $Root $BackupDir
+            Initialize-AgentRoot; Set-StopWindow
             Invoke-Nssm start BalanzaService; Confirm-Running; Confirm-Healthy $Root
             Set-MigrationPhase $Root $BackupDir 'healthy'; Complete-Migration $Root $BackupDir; return 0
         } catch { }

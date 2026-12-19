@@ -104,6 +104,8 @@ Name: "{app}\logs"
 Name: "{group}\Configurar {#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Configurar"
 Name: "{group}\Ver Logs"; Filename: "{app}\ver-logs.cmd"
 Name: "{group}\Reiniciar Servicio"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Reiniciar"
+; T8b: entrega el codigo de vinculacion del agente de impresion (lo escribe un administrador en la ventana elevada)
+Name: "{group}\Vincular agente de impresion"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\lanzador.ps1"" -Accion Vincular"
 Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]

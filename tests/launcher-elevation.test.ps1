@@ -9,8 +9,8 @@ foreach ($name in 'launcher adapters', 'launcher decisions') {
     . ([scriptblock]::Create($block))
 }
 # Mocks replace the adapters that would elevate or wait for the user.
-function Start-Elevated($FilePath, $Arguments, [switch]$Wait) {
-    $script:elevations += [pscustomobject]@{ File = $FilePath; Arguments = $Arguments; Wait = [bool]$Wait }
+function Start-Elevated($FilePath, $Arguments, [switch]$Wait, [switch]$Visible) {
+    $script:elevations += [pscustomobject]@{ File = $FilePath; Arguments = $Arguments; Wait = [bool]$Wait; Visible = [bool]$Visible }
     if ($script:elevationFails) { throw 'The operation was canceled by the user' }
     return $script:exitCode
 }
@@ -98,10 +98,33 @@ try {
     Assert-True ((Invoke-Launcher 'Configurar' $root) -eq 3 -and $messages[-1] -match 'permiso de administrador') 'configure cancelled'
     Write-Output 'PASS configure elevates the system Notepad on the protected config.json'
 
+    # T8b Vincular: the verified helper runs its Link phase elevated in a visible, interactive window (no -NonInteractive:
+    # it asks for the code), the launcher waits and explains the result; the code never passes through the launcher.
+    Set-Content -LiteralPath $helper -Value '# helper' -Encoding ASCII; Write-Manifest ('service-lifecycle.ps1=' + (Hash $helper))
+    Reset-Launcher
+    $code = Invoke-Launcher 'Vincular' $root
+    Assert-True ($code -eq 0 -and $elevations.Count -eq 1) "link code $code"
+    Assert-True ($elevations[0].File -eq "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe") "link file $($elevations[0].File)"
+    Assert-True ($elevations[0].Arguments -ceq ('-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -Phase Link -Root "' + $root + '"')) "link arguments $($elevations[0].Arguments)"
+    Assert-True ($elevations[0].Wait -and $elevations[0].Visible) 'link waits in a visible window'
+    Assert-True ($messages[-1] -match 'entregado' -and $messages[-1] -match 'reinici') "link message $($messages[-1])"
+    $expected = @{ 50 = 'ocho digitos'; 51 = 'Configurar'; 52 = 'pendiente'; 53 = 'TrazamarAgent'; 54 = 'No se pudo guardar'; 20 = 'codigo 20' }
+    foreach ($exit in $expected.Keys) {
+        Reset-Launcher; $exitCode = $exit
+        $code = Invoke-Launcher 'Vincular' $root
+        Assert-True ($code -eq $exit -and $messages[-1] -match $expected[$exit]) "link exit $exit -> $code $($messages[-1])"
+    }
+    Reset-Launcher; $elevationFails = $true
+    Assert-True ((Invoke-Launcher 'Vincular' $root) -eq 3 -and $messages[-1] -match 'permiso de administrador') 'link cancelled'
+    Add-Content -LiteralPath $helper -Value 'x' -Encoding ASCII
+    Reset-Launcher
+    Assert-True ((Invoke-Launcher 'Vincular' $root) -eq 2 -and $elevations.Count -eq 0) 'modified helper elevated for Vincular'
+    Write-Output 'PASS vincular runs the verified Link phase in a visible elevated window and explains every result'
+
     # A root the command line cannot carry safely is refused before anything else.
     foreach ($bad in "$root\", 'C:\a"b', '\\srv\share\x', 'C:', '') {
         Reset-Launcher
-        Assert-True ((Invoke-Launcher 'Reiniciar' $bad) -eq 2 -and (Invoke-Launcher 'Configurar' $bad) -eq 2 -and $elevations.Count -eq 0) "root [$bad]"
+        Assert-True ((Invoke-Launcher 'Reiniciar' $bad) -eq 2 -and (Invoke-Launcher 'Configurar' $bad) -eq 2 -and (Invoke-Launcher 'Vincular' $bad) -eq 2 -and $elevations.Count -eq 0) "root [$bad]"
     }
     Write-Output 'PASS unsafe roots refused'
 } finally {

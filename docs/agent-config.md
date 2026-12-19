@@ -1,20 +1,41 @@
-# Configuración del agente (T8a)
+# Configuración del agente (T8a, T8b)
 
 Camino real del agente: `createRuntime({ config, env, logger })` de
 `src/agent/runtime.js`. Usa el almacén de Windows (`windows-store.js` /
 `profile-store.ps1`), el diario en `%ProgramData%\TrazamarAgent\journal` con su
 clave sellada por DPAPI, el adaptador **simulador** y `fetch` de Node (HTTPS
-real) hacia los backends configurados. T8b lo ejecuta en un `worker_thread`
-dentro de BalanzaService; hasta entonces nada lo arranca. Tras `await
+real) hacia los backends configurados. BalanzaService lo ejecuta en un
+`worker_thread` (ver [Hilo del agente](#hilo-del-agente-t8b)). Tras `await
 agent.stop()`, llamar a `agent.close()` para liberar el diario.
+
+## Activarlo en una estación
+
+Lo hace un administrador, una vez por equipo:
+
+1. «Configurar Balanza Service»: en el bloque `agent` de `config.json`, poner
+   el origen HTTPS del backend de prueba en `origins`, su `ENVIRONMENT_ID` en
+   `simulatorAllowedEnvironments` y `"enabled": true`. Una instalación anterior
+   no trae el bloque: copiarlo del ejemplo de abajo. Sin bloque, o con
+   `enabled` distinto de `true`, el agente queda apagado.
+2. «Reiniciar Servicio». En `logs\service.log` aparecen las líneas
+   `[agente] …`; un bloque inválido deja `[agente] Configuración del agente
+   inválida: <clave>. El agente no se inicia; la balanza sigue.`
+3. En Trazamar, «Vincular PC nuevo» da un código de 8 dígitos; en la estación,
+   «Vincular agente de impresion» lo entrega (ver
+   [soporte del instalador](soporte-instalador.md)).
+
+Para apagarlo: `"enabled": false` y reiniciar. La credencial y el diario quedan
+en `%ProgramData%\TrazamarAgent`.
 
 ## Bloque `agent`
 
 `parseAgentConfig(raw)` de `src/agent/config.js` valida el bloque. Es estricto:
 cualquier clave desconocida o valor inválido rechaza el bloque entero con
 `TypeError` «Configuración del agente inválida: <clave>.» (nombra la clave,
-nunca el valor). Quien lo llama (T8b) decide qué hacer sin bloque; la balanza no
-depende de esto.
+nunca el valor). El hilo solo arranca con `enabled: true` y el bloque válido;
+la balanza no depende de esto. El `config.json` que instala una instalación
+nueva trae este bloque con `enabled: false`; una actualización nunca cambia el
+`config.json` de la estación.
 
 ```json
 {
@@ -29,7 +50,7 @@ depende de esto.
 
 | Clave | Tipo | Por defecto | Regla |
 |---|---|---|---|
-| `enabled` | booleano | `false` | Lo lee T8b para arrancar el hilo. Cualquier otro tipo es inválido. |
+| `enabled` | booleano | `false` | Solo `true` arranca el hilo. Cualquier otro tipo es inválido. |
 | `adapter` | texto | — (obligatoria) | Solo `"simulator"`. No existe adaptador físico. |
 | `origins` | objeto | — (obligatoria) | Claves `production` y/o `training` (perfiles del agente, no entornos del backend), al menos una. Cada valor es un origen HTTPS canónico (`https://host[:puerto]`, sin `/` final, ruta ni credenciales). Los dos orígenes deben ser distintos. No hay restricción de dominio: puede ser un backend real. |
 | `simulatorAllowedEnvironments` | lista de textos | — (obligatoria) | Hasta 16 `ENVIRONMENT_ID` de backend distintos, cada uno `^[A-Za-z0-9][\w.:-]{0,63}$`. Lista vacía: el agente solo envía heartbeats. **Nunca incluir el entorno de producción.** |
@@ -107,8 +128,11 @@ la API lo envíe, la barrera queda cerrada: nunca abierta.
   de permisos. Si no, «Diario simulado inválido.» y no se toca el directorio. En
   POSIX siguen las reglas de siempre (propietario el proceso, sin permisos de
   grupo ni otros).
-- El instalador (T8b) debe crear `%ProgramData%\TrazamarAgent` con DACL
-  protegida (ver [AG-01](agent-profiles.md#custodia-y-recuperación)).
+- El instalador crea `%ProgramData%\TrazamarAgent` (SYSTEM y Administradores,
+  sin herencia) en instalación nueva y en actualización si falta, y nunca toca
+  una existente (ver [AG-01](agent-profiles.md#custodia-y-recuperación)). Con
+  una cuenta de servicio distinta de LocalSystem la sonda rechaza el diario: el
+  agente no arranca (falla cerrada).
 
 ## Plazos
 
@@ -117,16 +141,43 @@ la API lo envíe, la barrera queda cerrada: nunca abierta.
   los 11 s, dentro del drenaje de 15 s de `stop()`. Ver
   [AG03](agent-journal.md#procesamiento).
 
+## Hilo del agente (T8b)
+
+`src/index.js` crea `createRunner({ config, logger })` de `src/agent/runner.js`
+y llama a `start()` después de que el servidor escucha y la lectura serial
+arrancó; en el cierre, `await stop()` antes del cierre de siempre. Nada más
+cambia en el servicio y la lectura de la balanza no se toca (D01).
+
+- `start()` sin bloque o sin `enabled: true` registra `[agente] … desactivado`
+  y no crea el hilo; con un bloque inválido registra la clave (aviso) y tampoco.
+- El hilo (`src/agent/worker.js`) llama a `createRuntime` con el bloque y
+  `toPort(parentPort)`: abrir el diario (PowerShell, DPAPI y sonda de ACL), el
+  almacén, los commits y los intentos corren ahí, nunca en el hilo de la
+  balanza.
+- Si la creación falla (`[agente] agent.failed reason=create`) o el hilo
+  termina solo, se registra (nunca el texto del error) y se vuelve a crear a
+  los 5 s, duplicando la espera hasta 5 min; un hilo que funcionó al menos 60 s
+  empieza otra vez en 5 s.
+- `stop()` pide al hilo `await agent.stop()` (drena hasta 15 s) y
+  `agent.close()`, y lo corta a los 18 s. El servicio sale solo a los 19,5 s y
+  NSSM espera 20 s (`AppStopMethod*`, instalación nueva y actualización). Una
+  parada que no drena es una parada no limpia: más resoluciones humanas, nunca
+  un duplicado. Al apagar Windows el sistema puede cortar antes.
+
 ## Logs hacia el hilo principal
 
-`toPort(port)` de `src/agent/log.js` es el `logger` para T8b: cada evento sale
+`toPort(port)` de `src/agent/log.js` es el `logger` del hilo: cada evento sale
 como `port.postMessage({ type: 'agent.log', entry })`. `entry` es
 `{ level, event, ...campos }` con `level` `info`, `warn` o `error`, `event` de
 la forma `grupo.nombre` y solo los campos permitidos (números, booleanos o
 identificadores de hasta 40 caracteres): se clona y serializa a JSON sin
-pérdida, y nunca lleva ZPL, credenciales, tokens ni códigos de vínculo.
+pérdida, y nunca lleva ZPL, credenciales, tokens ni códigos de vínculo. El
+hilo principal lo vuelve a filtrar con `createLog` y lo escribe en el log del
+servicio como `[agente] <evento> clave=valor …` con el mismo nivel.
 
 ## Certificados
 
 `fetch` de Node usa su propio almacén de CA, no el de Windows. Un backend de
-prueba con CA propia necesita `NODE_EXTRA_CA_CERTS` en el servicio (T8b).
+prueba con CA propia necesita `NODE_EXTRA_CA_CERTS` en el entorno del servicio
+(`nssm set BalanzaService AppEnvironmentExtra NODE_EXTRA_CA_CERTS=<ruta .pem>`,
+a mano; el instalador no lo configura).

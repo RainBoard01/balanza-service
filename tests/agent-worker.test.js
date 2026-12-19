@@ -1,0 +1,198 @@
+'use strict';
+
+// T8b: the agent runs in a worker_thread inside BalanzaService (L58). The runner
+// starts it only with config.agent.enabled === true and a valid block, forwards
+// its fixed-shape entries to the service log, restarts a crashed thread with a
+// capped backoff and, on shutdown, waits for the drain before terminating it.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const http = require('node:http');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { spawn } = require('node:child_process');
+const { createRunner } = require('../src/agent/runner');
+
+const fake = join(__dirname, 'fixtures', 'agent-worker-fake.js');
+const block = mode => ({ enabled: true, adapter: 'simulator', origins: { production: `https://${mode}.example.com` },
+  simulatorAllowedEnvironments: ['staging'] });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function collector() {
+  const lines = [];
+  const logger = {};
+  for (const level of ['debug', 'info', 'warn', 'error']) logger[level] = text => lines.push({ level, text });
+  return { lines, logger, texts: () => lines.map(line => line.text), count: text => lines.filter(line => line.text.includes(text)).length };
+}
+
+async function until(check, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timeout');
+    await sleep(10);
+  }
+}
+
+function runner(t, config, timing = {}, filename = fake) {
+  const log = collector();
+  const instance = createRunner({ config, logger: log.logger, filename, timing: { first: 40, max: 80, ...timing } });
+  t.after(() => instance.stop());
+  return { ...log, runner: instance };
+}
+
+test('off by default: no block, enabled not exactly true or an invalid block never start a thread', async t => {
+  for (const config of [{}, { agent: null }, { agent: { ...block('ok'), enabled: false } }, { agent: { ...block('ok'), enabled: 'true' } }]) {
+    const { runner: instance, lines, count } = runner(t, config);
+    assert.equal(instance.start(), false);
+    await sleep(150);
+    assert.equal(count('fake.created'), 0);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].level, 'info');
+    assert.match(lines[0].text, /^\[agente\] .*desactivado/);
+    await instance.stop();
+  }
+  // Invalid block with enabled true: the key is named, never the value; weighing is not involved.
+  const { runner: instance, lines, count } = runner(t, { agent: { ...block('ok'), token: 'secret-value' } });
+  assert.equal(instance.start(), false);
+  await sleep(150);
+  assert.equal(count('fake.created'), 0);
+  assert.deepEqual(lines.map(line => line.level), ['warn']);
+  assert.match(lines[0].text, /Configuración del agente inválida: token\./);
+  assert.doesNotMatch(lines[0].text, /secret-value/);
+});
+
+test('start and stop: entries reach the service log; stop awaits agent.stop() then close() and the thread ends', async t => {
+  const { runner: instance, texts, count } = runner(t, { agent: block('drain') });
+  assert.equal(instance.start(), true);
+  await until(() => count('fake.started'));
+  assert.deepEqual(texts().slice(0, 2), ['[agente] fake.created reason=drain', '[agente] fake.started']);
+  const started = Date.now();
+  await instance.stop();
+  assert.ok(Date.now() - started >= 250, 'waited for the drain');
+  const tail = texts().slice(2);
+  assert.deepEqual(tail, ['[agente] fake.stopping', '[agente] fake.closed', '[agente] agent.stopped outcome=drained']);
+  await sleep(200);
+  assert.equal(count('fake.created'), 1, 'no restart after a requested stop');
+  assert.equal(await instance.stop(), undefined, 'stop is idempotent');
+});
+
+test('a stop that never drains is cut at the stop timeout: the thread is terminated, never waited for', async t => {
+  const { runner: instance, lines, count } = runner(t, { agent: block('hang') }, { stopTimeout: 400 });
+  instance.start();
+  await until(() => count('fake.started'));
+  const started = Date.now();
+  await instance.stop();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 380 && elapsed < 2000, `elapsed ${elapsed}`);
+  assert.equal(count('fake.closed'), 0);
+  assert.ok(lines.some(line => line.level === 'warn' && /se corta el hilo/.test(line.text)));
+});
+
+test('a crashed thread is logged without its message and restarted; a requested stop ends the restarts', async t => {
+  const { runner: instance, lines, count } = runner(t, { agent: block('crash') });
+  instance.start();
+  await until(() => count('fake.created') >= 2);
+  assert.ok(lines.some(line => line.level === 'warn' && /el hilo terminó \(código 1\); reintento en 40 ms/.test(line.text)));
+  assert.ok(!lines.some(line => /boom|secret/.test(line.text)), 'error text never logged');
+  await instance.stop();
+  const created = count('fake.created');
+  await sleep(300);
+  assert.equal(count('fake.created'), created);
+});
+
+test('a failed creation restarts with a doubling delay capped at the maximum; stop during the wait cancels it', async t => {
+  const { runner: instance, lines, count } = runner(t, { agent: block('throw') });
+  instance.start();
+  await until(() => count('reintento en') >= 3);
+  const delays = lines.filter(line => /reintento en/.test(line.text)).map(line => Number(line.text.match(/reintento en (\d+) ms/)[1]));
+  assert.deepEqual(delays.slice(0, 3), [40, 80, 80]);
+  assert.ok(lines.some(line => line.level === 'error' && line.text === '[agente] agent.failed reason=create'));
+  assert.ok(!lines.some(line => /secret|user:/.test(line.text)));
+  await instance.stop();
+  const created = count('fake.created');
+  await sleep(250);
+  assert.equal(count('fake.created'), created);
+});
+
+test('a stop requested while the thread is still creating the agent never starts it and still closes it', async t => {
+  const { runner: instance, texts, count } = runner(t, { agent: block('slow') });
+  instance.start();
+  await until(() => count('fake.created'));
+  await instance.stop();
+  assert.equal(count('fake.started'), 0);
+  assert.deepEqual(texts().slice(1), ['[agente] fake.stopping', '[agente] fake.closed', '[agente] agent.stopped outcome=drained']);
+});
+
+test('the thread blocking for 600 ms (journal, PowerShell) never blocks the scale thread', async t => {
+  const { runner: instance, count } = runner(t, { agent: block('busy') });
+  instance.start();
+  await until(() => count('fake.created'));
+  let last = performance.now();
+  let worst = 0;
+  const timer = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; }, 10);
+  await until(() => count('fake.started'));
+  await sleep(700);
+  clearInterval(timer);
+  assert.ok(worst < 300, `main thread gap ${worst} ms`);
+});
+
+test('the real worker.js: without the Windows service store the creation fails closed, is logged and retried', async t => {
+  const { runner: instance, lines, count } = runner(t, { agent: block('real') }, { first: 5000 }, join(__dirname, '..', 'src', 'agent', 'worker.js'));
+  assert.equal(instance.start(), true);
+  await until(() => count('reintento en'), 20000);
+  assert.ok(lines.some(line => line.text === '[agente] agent.failed reason=create'), JSON.stringify(lines));
+  await instance.stop();
+});
+
+// The additive lines of src/index.js: the scale server listens and keeps answering while the agent
+// thread fails; SIGTERM waits for the agent before the usual shutdown (POSIX signals only).
+test('BalanzaService starts the agent after listen and a failing agent never stops weighing', async t => {
+  const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'balanza-t8b-'));
+  const port = await new Promise(resolve => {
+    const probe = net.createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
+  });
+  fs.writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    serial: { port: join(dir, 'no-such-port'), baudRate: 9600, dataBits: 8, parity: 'none', stopBits: 1 },
+    server: { port, host: '127.0.0.1' }, websocket: { enabled: true, heartbeatInterval: 30000 }, parser: {},
+    logging: { enabled: true, level: 'info' }, agent: block('real'),
+  }));
+  const child = spawn(process.execPath, [join(__dirname, '..', 'src', 'index.js')], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.on('data', chunk => { output += chunk; });
+  const exited = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
+  // Windows refuses to delete the child's working directory while it runs: end it first.
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await until(() => output.includes('agent.failed reason=create'), 20000);
+  assert.ok(output.indexOf('Servidor iniciado') < output.indexOf('[agente]'), output);
+  const health = await new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${port}/health`, response => { response.resume(); resolve(response.statusCode); }).on('error', reject);
+  });
+  assert.equal(health, 200);
+  // Shutdown: the agent drains before the usual teardown, all inside NSSM's 20 s window.
+  const source = fs.readFileSync(join(__dirname, '..', 'src', 'index.js'), 'utf8');
+  const shutdown = source.slice(source.indexOf('async function gracefulShutdown'));
+  assert.ok(shutdown.indexOf('setTimeout(() => process.exit(1), 19500).unref();') < shutdown.indexOf('await agentRunner.stop();'));
+  assert.ok(shutdown.indexOf('await agentRunner.stop();') < shutdown.indexOf('serialReader.disconnect();'));
+  if (process.platform === 'win32') return;
+  child.kill('SIGTERM');
+  const { code } = await Promise.race([exited, sleep(10000).then(() => ({ code: 'timeout' }))]);
+  assert.equal(code, 0, output);
+  assert.ok(output.indexOf('Cerrando servicio') < output.indexOf('Servidor cerrado'));
+});
+
+test('the shipped config.json carries the documented agent block, disabled; enabling it is the only change validation needs', async t => {
+  const shipped = JSON.parse(fs.readFileSync(join(__dirname, '..', 'config.json'), 'utf8'));
+  const docs = fs.readFileSync(join(__dirname, '..', 'docs', 'agent-config.md'), 'utf8');
+  const example = JSON.parse(docs.split('## Bloque `agent`')[1].match(/```json\n([\s\S]+?)\n```/)[1]);
+  assert.deepEqual(shipped.agent, example.agent);
+  assert.equal(shipped.agent.enabled, false);
+  assert.doesNotThrow(() => require('../src/agent/config').parseAgentConfig({ ...shipped.agent, enabled: true }));
+  const { runner: instance, lines } = runner(t, shipped);
+  assert.equal(instance.start(), false);
+  assert.match(lines[0].text, /agent\.enabled no es true: desactivado/);
+});

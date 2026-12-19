@@ -1,19 +1,20 @@
-# Launcher for the "Configurar" and "Reiniciar Servicio" shortcuts (U1c, docs/installer-upgrade.md).
+# Launcher for the "Configurar", "Reiniciar Servicio" and "Vincular agente de impresion" shortcuts (U1c, T8b, docs/installer-upgrade.md).
 # It lives in the protected install root and runs without elevation. Before asking for elevation (UAC) it checks
 # the SHA-256 of the project file that would run elevated against lanzador-manifiesto.txt, written by the
 # installer into the same root. The launcher itself never runs elevated: only the verified helper or the system
 # Notepad do. Exit codes: 0 done, 2 refused (file, manifest or folder), 3 no administrator permission,
-# otherwise the code of service-lifecycle.ps1 -Phase Restart.
-param([ValidateSet('Configurar','Reiniciar')][string]$Accion)
+# otherwise the code of service-lifecycle.ps1 -Phase Restart or -Phase Link (50-54 there, docs/soporte-instalador.md).
+param([ValidateSet('Configurar','Reiniciar','Vincular')][string]$Accion)
 $ErrorActionPreference = 'Stop'
 
 # Begin launcher adapters
 function Read-FileSha256($Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function Read-ManifestLines($Path) { Get-Content -LiteralPath $Path }
-# UAC prompt: a standard user must type administrator credentials. With -Wait the exit code of the elevated process is returned.
-function Start-Elevated($FilePath, $Arguments, [switch]$Wait) {
+# UAC prompt: a standard user must type administrator credentials. With -Wait the exit code of the elevated process is returned;
+# -Visible keeps that window on screen (the Link phase asks the administrator for the code there).
+function Start-Elevated($FilePath, $Arguments, [switch]$Wait, [switch]$Visible) {
     if ($Wait) {
-        $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Verb RunAs -WindowStyle $(if ($Visible) { 'Normal' } else { 'Hidden' }) -Wait -PassThru
         return $process.ExitCode
     }
     Start-Process -FilePath $FilePath -ArgumentList $Arguments -Verb RunAs | Out-Null
@@ -68,6 +69,20 @@ function Invoke-Launcher($Accion, $Root) {
             Show-Message "No se pudo reiniciar BalanzaService (codigo $code). Muestra este codigo a un administrador."
             return $code
         }
+        'Vincular' {
+            $helper = Join-Path $Root 'service-lifecycle.ps1'
+            if (!(Test-Original $Root 'service-lifecycle.ps1')) {
+                Show-Message "No se ejecuto nada: service-lifecycle.ps1 no coincide con el original instalado (o falta $ManifestName). No lo ejecutes a mano. $Reinstall"
+                return 2
+            }
+            # Interactive window: the helper asks for the code there; this launcher never sees or passes it.
+            $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -Phase Link -Root "' + $Root + '"'
+            try { $code = Start-Elevated $PowerShellExe $arguments -Wait -Visible }
+            catch { Show-Message (Get-NoPermissionText); return 3 }
+            if ($code -isnot [int] -or $code -lt 0) { $code = 1 }
+            Show-Message (Get-LinkText $code)
+            return $code
+        }
         'Configurar' {
             try { $null = Start-Elevated $NotepadExe ('"' + (Join-Path $Root 'app\config.json') + '"') }
             catch { Show-Message (Get-NoPermissionText); return 3 }
@@ -76,11 +91,22 @@ function Invoke-Launcher($Accion, $Root) {
     }
     return 2
 }
+function Get-LinkText($Code) {
+    switch ($Code) {
+        0 { 'Codigo entregado al agente de impresion y servicio reiniciado. En unos segundos el equipo aparece en Trazamar.' }
+        50 { 'No se entrego nada: se cancelo o el codigo no tiene ocho digitos. Vuelve a intentarlo.' }
+        51 { 'No se entrego nada: el agente no esta activado (agent.enabled) o no tiene direccion para ese perfil. Usa Configurar primero.' }
+        52 { 'No se entrego nada: ya hay un codigo pendiente para ese perfil. Espera unos segundos con el servicio en marcha y vuelve a intentarlo.' }
+        53 { 'No se entrego nada: falta la carpeta protegida %ProgramData%\TrazamarAgent o no es segura. Pide a un administrador que reinstale Balanza Service.' }
+        54 { 'No se pudo guardar el codigo. No se reinicio el servicio. Vuelve a intentarlo.' }
+        default { "No se pudo vincular o reiniciar BalanzaService (codigo $Code). Muestra este codigo a un administrador." }
+    }
+}
 function Get-NoPermissionText {
     'No se obtuvo el permiso de administrador (cancelaste la solicitud o la cuenta no tiene ese permiso). No se hizo nada. Pide a un administrador que escriba su clave cuando Windows la solicite.'
 }
 # End launcher decisions
 
 $code = Invoke-Launcher $Accion $PSScriptRoot
-if ($Accion -eq 'Reiniciar' -or $code) { Wait-Close }
+if ($Accion -in 'Reiniciar','Vincular' -or $code) { Wait-Close }
 exit $code

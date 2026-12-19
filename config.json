@@ -19,5 +19,11 @@
     "enabled": true,
     "level": "info",
     "file": "logs/balanza.log"
+  },
+  "agent": {
+    "enabled": false,
+    "adapter": "simulator",
+    "origins": { "production": "https://staging.example.com" },
+    "simulatorAllowedEnvironments": ["staging"]
   }
 }
