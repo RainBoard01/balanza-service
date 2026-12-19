@@ -9,18 +9,24 @@ const shell = () => path.join(process.env.SystemRoot, 'System32', 'WindowsPowerS
 const encoded = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
   Buffer.from(script, 'utf16le').toString('base64')];
 
+// T9a: profile-store.ps1 answers exit 0 and exactly one JSON value (`null`
+// for a missing profile or inbox). Anything else fails closed with a code the
+// agent logs (index.js `agent.state` reason=store); stdout itself is never logged.
+const failure = (message, code) => Object.assign(Error(message), { code });
+
 async function invoke(operation, env, value) {
-  if (process.platform !== 'win32') throw Error('Service storage unavailable');
+  if (process.platform !== 'win32') throw failure('Service storage unavailable', 'STORE_UNAVAILABLE');
   const script = await readFile(path.join(__dirname, 'profile-store.ps1'), 'utf8');
   const result = await new Promise((resolve, reject) => {
-    const fail = () => reject(Error('Service storage unavailable'));
+    const fail = () => reject(failure('Service storage unavailable', 'STORE_UNAVAILABLE'));
     const child = execFile(shell(), encoded(script), { timeout: 8000, windowsHide: true, maxBuffer: 16384 },
       (error, stdout) => error ? fail() : resolve(stdout));
     child.stdin.on('error', fail);
     child.stdin.end(JSON.stringify({ operation, env, value }));
   });
+  if (!result.trim()) throw failure('Empty service storage response', 'STORE_EMPTY_OUTPUT');
   try { return JSON.parse(result); }
-  catch { throw Error('Invalid service storage response'); }
+  catch { throw failure('Invalid service storage response', 'STORE_INVALID_JSON'); }
 }
 
 // T8a: the journal directory ACL, checked right before opening it (journal.js

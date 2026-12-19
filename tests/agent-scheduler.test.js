@@ -848,6 +848,20 @@ test('attempt logs name each outcome and never carry a payload, token or credent
   }
 });
 
+// F3 (T9a report): an empty poll (204) is debug, below the service log level
+// (about 5,800 lines a day per printer at info); a claimed job stays info.
+test('an empty claim poll logs at debug, a claimed job at info', async t => {
+  const entries = [];
+  const prod = work(printerId);
+  const { agent } = await setup(t)({ logger: entry => entries.push(entry), trainees: null,
+    prod: { ...prod, claim: [prod.claim, { status: 204 }] } });
+  assert.equal(await agent.processOne('production', printerId), 'simulated');
+  assert.equal(await agent.processOne('production', printerId), 'empty');
+  assert.deepEqual(entries.filter(entry => entry.event === 'attempt.claim').map(({ level, status }) => [level, status]),
+    [['info', 'claimed'], ['debug', undefined]]);
+  assert.equal(entries.find(entry => entry.level === 'debug').http, 204);
+});
+
 test('the logger receives only named scalar fields, never a token-sized or free-text value', () => {
   const entries = [];
   const log = require('../src/agent/log').createLog(entry => entries.push(entry));

@@ -7,7 +7,8 @@
 // event name are fixed shapes too, so every entry is plain, cloneable data.
 const fields = new Set(['env', 'printerId', 'jobId', 'attemptId', 'phase', 'action', 'status',
   'outcome', 'reason', 'errorCode', 'http', 'count', 'code', 'environment']);
-const levels = new Set(['info', 'warn', 'error']);
+// F3: `debug` reaches the service Logger, which drops it below its level (info by default).
+const levels = new Set(['debug', 'info', 'warn', 'error']);
 
 function createLog(logger) {
   if (typeof logger !== 'function') return () => {};

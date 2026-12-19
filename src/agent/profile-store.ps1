@@ -124,6 +124,14 @@ function Assert-FixedVolume($drive) {
     if (-not $drive.IsReady -or $drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'volume' }
 }
 
+# T9a: the contract with windows-store.js is exit 0 and exactly one JSON value on stdout (any failure: exit 1, nothing).
+# Windows PowerShell 5.1 writes nothing for ConvertTo-Json -InputObject $null, so a missing profile or inbox is the
+# literal null. -InputObject, never the pipeline: an empty or single-element array stays one value.
+function ConvertTo-StoreJson($value) {
+    if ($null -eq $value) { return 'null' }
+    return ConvertTo-Json -InputObject $value -Compress -Depth 5
+}
+
 function Execute($request) {
     Assert-Service
     $parent = Get-Item -LiteralPath ([Environment]::GetFolderPath('CommonApplicationData')) -Force
@@ -181,5 +189,5 @@ function Execute($request) {
 try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $result = Execute ([Console]::In.ReadToEnd() | ConvertFrom-Json)
-    [Console]::Write((ConvertTo-Json -InputObject $result -Compress -Depth 5))
+    [Console]::Write((ConvertTo-StoreJson $result))
 } catch { exit 1 }

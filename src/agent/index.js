@@ -125,6 +125,10 @@ function makeStore(fixtures, journal, latency) {
 
 // Sequence jump after a 409 to discover without a code (see update).
 const resync = 1000;
+// F2: an unchanged state is logged again after an hour (online never).
+const remind = 60 * 60000;
+const stateLevels = { online: 'info', offline: 'warn', unlinked: 'warn', relink: 'warn', blocked: 'error' };
+const storeCode = error => typeof error?.code === 'string' && error.code.startsWith('STORE_') ? error.code : undefined;
 
 // `trainingPhysicalEnabled` mirrors TRAINING_PHYSICAL_ENABLED: only `true`, on a
 // PC without production ever, lets training reach a physical adapter (A-029).
@@ -177,6 +181,24 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     let environment = null;
     let gate;
     const allowedHere = () => !real || (environment !== null && allowed.includes(environment));
+    // F2 (T9a): each cycle's state and its reason (a fixed identifier, never
+    // a value) are logged when they change and hourly while unchanged. A store
+    // failure fails closed with its windows-store.js code.
+    let why;
+    let reported;
+    function outcome(state, reason, data) {
+      why = { reason, ...data };
+      return state;
+    }
+    const storeFailure = error => outcome('blocked', storeCode(error) ? 'store' : 'unexpected', { errorCode: storeCode(error) });
+    function report(state) {
+      const data = { env, status: state, ...why };
+      const key = JSON.stringify(data);
+      const now = performance.now();
+      if (key === reported?.key && (state === 'online' || now - reported.at < remind)) return;
+      reported = { key, at: now };
+      log(stateLevels[state], 'agent.state', data);
+    }
     const retry = backoff();
     const resolution = backoff();
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
@@ -200,13 +222,15 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       rejected = { ...profile, revoked };
       try {
         await store.write(env, rejected);
-      } catch { return 'blocked'; }
+      } catch (error) { return storeFailure(error); }
       rejected = undefined;
-      return 'relink';
+      return outcome('relink', revoked);
     }
 
     async function update() {
-      if (duplicated || !validOrigin(origin)) return 'blocked';
+      why = undefined;
+      if (duplicated) return outcome('blocked', 'duplicateOrigin');
+      if (!validOrigin(origin)) return outcome('blocked', 'origin');
       if (rejected) return reject(rejected.revoked);
       session = undefined;
       identity ??= Promise.resolve().then(() => store.identity()).catch(error => {
@@ -214,23 +238,25 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         throw error;
       });
       const installationId = await identity;
-      if (!uuid(installationId)) return 'blocked';
+      if (!uuid(installationId)) return outcome('blocked', 'identity');
       const saved = await store.read(env);
       if (saved && (saved.origin !== origin || saved.installationId !== installationId || saved.env !== env)) {
         journal?.quarantine(env);
-        return 'blocked';
+        return outcome('blocked', 'profileMismatch');
       }
       const pending = await store.take(env);
       const marker = { env, origin, installationId };
       profile = marker;
       let registration = saved?.registration;
       if (pending == null && saved?.sequence !== undefined) {
-        if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0 || saved.sequence === Number.MAX_SAFE_INTEGER) return 'blocked';
+        if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0 || saved.sequence === Number.MAX_SAFE_INTEGER) {
+          return outcome('blocked', 'sequence');
+        }
         marker.sequence = saved.sequence;
       }
       if (pending != null) {
         if (pending.origin !== origin || typeof pending.code !== 'string' || !/^\d{8}$/.test(pending.code)) {
-          return 'blocked';
+          return outcome('blocked', 'inbox');
         }
         journal?.quarantine(env);
         // Commit the recovery state before the one operation we must never repeat.
@@ -241,17 +267,17 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           });
           if (response.status !== 201) {
             await response.body?.cancel();
-            return 'relink';
+            return outcome('relink', 'register', { http: response.status });
           }
           registration = await json(response);
-          if (!validSession(registration)) return 'relink';
+          if (!validSession(registration)) return outcome('relink', 'register');
           await store.write(env, { ...marker, registration });
           if (journal) marker.sequence = (await store.read(env)).sequence;
           inventory.reset();
-        } catch { return 'relink'; }
+        } catch (error) { return outcome('relink', 'register', { errorCode: storeCode(error) }); }
       }
-      if (!registration) return saved ? 'relink' : 'unlinked';
-      if (!validSession(registration)) return 'blocked';
+      if (!registration) return saved ? outcome('relink', saved.revoked ?? 'noSession') : outcome('unlinked', 'noProfile');
+      if (!validSession(registration)) return outcome('blocked', 'session');
 
       // Reserve the sequence before IO, credential included. Gaps are safe.
       // Without a report due nothing is written. L58-2: only after a heartbeat
@@ -320,13 +346,13 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         const response = await post('heartbeat', { version, sessionGeneration }, agentToken);
         if (response.status === 200) {
           const data = await json(response);
-          if (!Number.isSafeInteger(data?.sessionGeneration) || data.sessionGeneration < 1) return 'offline';
+          if (!Number.isSafeInteger(data?.sessionGeneration) || data.sessionGeneration < 1) return outcome('offline', 'response');
           if (data.sessionGeneration === sessionGeneration) {
             const { environmentId = null } = data;
             if (typeof data.lastHeartbeatAt !== 'string' || !Number.isFinite(Date.parse(data.lastHeartbeatAt))
               || Object.keys(data).length !== 2 + ('environmentId' in data)
               || (environmentId !== null && (typeof environmentId !== 'string' || environmentId.length > 128))) {
-              return 'offline';
+              return outcome('offline', 'response');
             }
             environment = environmentId;
             retry.reset();
@@ -335,11 +361,11 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         } else {
           if (![401, 403, 409].includes(response.status)) {
             await response.body?.cancel();
-            return 'offline';
+            return outcome('offline', 'http', { http: response.status });
           }
           response.body?.cancel().catch(() => {});
         }
-      } catch { return 'offline'; }
+      } catch { return outcome('offline', 'unreachable'); }
       return 'relink';
     }
 
@@ -407,7 +433,8 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       if (!retry.ready()) return [env, 'offline'];
       if (!running) {
         inventory.publish(null);
-        running = update().then(state => {
+        running = update().catch(storeFailure).then(state => {
+          report(state);
           if (journal && state === 'relink') journal.quarantine(env);
           return state;
         }).catch(() => 'blocked').finally(() => {

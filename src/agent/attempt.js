@@ -175,7 +175,7 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   }
   const claimed = await send('claim', { printerId, bindingGeneration, requestId: record.requestId });
   const job = claimed.body;
-  note(job || claimed.status === 204 ? 'info' : 'warn', 'attempt.claim',
+  note(job ? 'info' : claimed.status === 204 ? 'debug' : 'warn', 'attempt.claim',
     { http: claimed.status, status: job ? 'claimed' : claimed.lost ? 'lost' : undefined });
   if (claimed.status === 204) return fresh ? 'empty' : journal.finish(record, 'empty');
   if (rejected.includes(claimed.status)) return fresh ? 'conflict' : drop();

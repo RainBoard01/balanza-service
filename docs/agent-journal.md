@@ -312,7 +312,9 @@ pierden los contadores y el `installationId`).
 
 `createAgent({ ..., logger })` acepta una función que recibe un objeto por
 evento: `{ level, event, ...campos }`. Sin `logger` no se registra nada (T8 lo
-conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`),
+conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`; un
+poll vacío, `http=204`, va en `debug`, que el log del servicio descarta con su
+nivel `info` por defecto: F3),
 `attempt.start`, `attempt.send` (`outcome`), `attempt.receipt` (`action`,
 `http` o `status`), `attempt.veto` (`reason`: `expired`, `lease`, `deadline` u
 `ownership`), `attempt.backoff`, `attempt.drop`, `attempt.quarantine`,
@@ -321,12 +323,21 @@ guardada tras un 409 al inventario), `environment.gate` (`reason`: `allowed`,
 `unknown` o `notAllowed`; `environment`: el `ENVIRONMENT_ID` del backend),
 `journal.quarantine` y `journal.drop` (`reason`: `session`, `device`,
 `ambiguous` o `generation`), `journal.release`, `journal.recover` y
-`journal.error` (`code`). Solo pasan los campos `env`, `printerId`, `jobId`,
+`journal.error` (`code`) y `agent.state` (F2: `status` del ciclo y `reason`;
+se registra al cambiar el estado o el motivo y otra vez cada hora sin cambios,
+salvo `online`). `agent.state`: `online` (info); `offline` (warn) con `reason`
+`unreachable` (sin respuesta), `http` (más `http`) o `response` (respuesta
+inválida); `unlinked` (warn) con `noProfile`; `relink` (warn) con `register`
+(más `http` o `errorCode`), `noSession`, `heartbeat`, `discover`, `attempts` o
+`attempt` (el rechazo guardado); `blocked` (error) con `store` (más `errorCode`:
+`STORE_UNAVAILABLE`, `STORE_EMPTY_OUTPUT` o `STORE_INVALID_JSON`),
+`duplicateOrigin`, `origin`, `identity`, `profileMismatch`, `sequence`, `inbox`,
+`session` o `unexpected`. Solo pasan los campos `env`, `printerId`, `jobId`,
 `attemptId`, `phase`, `action`, `status`, `outcome`, `reason`, `errorCode`,
 `http`, `count`, `code` y `environment`, con números, booleanos o textos de
 identificador de hasta 40 caracteres: nunca el ZPL, la credencial, el token del
 claim ni el código de vínculo (un token de 43 caracteres no entra). `level` solo
-puede ser `info`, `warn` o `error` y `event` tiene la forma `grupo.nombre`; otro
+puede ser `debug`, `info`, `warn` o `error` y `event` tiene la forma `grupo.nombre`; otro
 valor descarta el evento. Cada entrada es un objeto plano que se clona y se
 serializa a JSON sin pérdida; `toPort(port)` la reenvía por `postMessage`
 (T8b, [agent-config.md](agent-config.md#logs-hacia-el-hilo-principal)). Un

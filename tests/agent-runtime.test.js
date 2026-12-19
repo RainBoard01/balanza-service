@@ -320,10 +320,12 @@ test('log port: every event is structured-cloneable, JSON-safe and free of secre
 test('log: level and event names are fixed; anything else is dropped', () => {
   const entries = [];
   const log = createLog(entry => entries.push(entry));
-  log('debug', 'attempt.claim');
+  log('trace', 'attempt.claim');
   log('info', 'Bearer ' + agentToken);
   log('info', 'attempt.claim', { code: agentToken, reason: { nested: true } });
-  assert.deepEqual(entries, [{ level: 'info', event: 'attempt.claim' }]);
+  // F3: debug passes; the service Logger drops it below its configured level.
+  log('debug', 'attempt.claim', { http: 204 });
+  assert.deepEqual(entries, [{ level: 'info', event: 'attempt.claim' }, { level: 'debug', event: 'attempt.claim', http: 204 }]);
 });
 
 // Windows-only pieces of item 2, structural elsewhere (real run on the test PC).

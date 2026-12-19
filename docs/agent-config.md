@@ -168,12 +168,19 @@ cambia en el servicio y la lectura de la balanza no se toca (D01).
 
 `toPort(port)` de `src/agent/log.js` es el `logger` del hilo: cada evento sale
 como `port.postMessage({ type: 'agent.log', entry })`. `entry` es
-`{ level, event, ...campos }` con `level` `info`, `warn` o `error`, `event` de
+`{ level, event, ...campos }` con `level` `debug`, `info`, `warn` o `error`, `event` de
 la forma `grupo.nombre` y solo los campos permitidos (números, booleanos o
 identificadores de hasta 40 caracteres): se clona y serializa a JSON sin
 pérdida, y nunca lleva ZPL, credenciales, tokens ni códigos de vínculo. El
 hilo principal lo vuelve a filtrar con `createLog` y lo escribe en el log del
-servicio como `[agente] <evento> clave=valor …` con el mismo nivel.
+servicio como `[agente] <evento> clave=valor …` con el mismo nivel (`debug`,
+como el poll vacío `attempt.claim http=204`, solo aparece con
+`logging.level: "debug"`). Por qué el agente no trabaja: la última línea
+`[agente] agent.state env=<perfil> status=<estado> reason=<motivo>` (se repite
+cada hora mientras no cambie; motivos en
+[agent-journal.md](agent-journal.md)), p. ej. `status=offline
+reason=unreachable` con el backend caído o `status=blocked reason=store
+errorCode=STORE_EMPTY_OUTPUT`.
 
 ## Certificados
 
