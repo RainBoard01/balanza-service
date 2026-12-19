@@ -6,7 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 
 // A wrapper, bound function or proxy cannot inherit a transport's authority.
 const transports = new WeakMap();
-const agents = /^\/api\/print-agents\/(register|heartbeat|discover)$/;
+const agents = /^\/api\/print-agents\/(register|heartbeat|discover|attempts)$/;
 const jobs = /^\/api\/print-jobs\/(claim|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/(start|renew|ack|fail|uncertain))$/;
 
 function trustedTransport(request, profiles) {

@@ -171,7 +171,8 @@ test('observing a different generation permanently fences a proof even without a
   child(options, 'movedIdle', 2);
   const next = child(options, 'lostAck', 3);
   assert.equal(next.result, 'quarantined');
-  assert.deepEqual(next.routes, ['heartbeat', 'discover']);
+  // U2: the block asks BE04 once; an unanswered read keeps it.
+  assert.deepEqual(next.routes, ['heartbeat', 'discover', 'attempts']);
 });
 
 test('a single durable store cannot authorize two agents or dispatch without discovery', async t => {
@@ -206,7 +207,7 @@ test('an ambiguous serial permanently fences a pending receipt', t => {
   child(options, 'lostAck', 1);
   const ambiguous = child(options, 'ambiguous', 2);
   assert.equal(ambiguous.result, 'quarantined');
-  assert.deepEqual(ambiguous.routes, ['heartbeat', 'discover']);
+  assert.deepEqual(ambiguous.routes, ['heartbeat', 'discover', 'attempts']);
   assert.equal(child(options, 'lostAck', 3).result, 'quarantined');
 });
 

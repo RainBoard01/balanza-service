@@ -87,12 +87,69 @@ Las pruebas con varias impresoras usan dispositivos sintéticos `sim:<número>`.
    simulador con el snapshot íntegro. Justo antes de esa llamada se vuelve a
    comprobar el lease de renew y el vencimiento del trabajo: si vencieron
    mientras se publicaba `sending`, no se envía y se informa `fail` con
-   `definitelyNotSent`. Tras caída en cualquiera de estas fases se
-   informa incertidumbre, nunca se repiten bytes. Solo `definitelyNotSent` da
-   lugar a `fail` con `TRANSPORT_PRE_SEND`; el backend decide `queued` o `failed`.
+   `definitelyNotSent`. Solo `definitelyNotSent` da lugar a `fail` con
+   `TRANSPORT_PRE_SEND`; el backend decide `queued` o `failed`, también si llega
+   después de que su barrido dejó el trabajo `uncertain` por lease vencido
+   (no envío tardío de BE04, mismo intento).
 5. Resultado y prueba se confirman antes de `ack`, `fail` o `uncertain`. Tras
    respuesta perdida solo se repite el mismo recibo y se valida el resultado
-   inmutable. `simulated` no confirma impresión. Un ACK tardío `uncertain` y la
-   cuarentena `quarantined` son bloqueos persistentes sin resolución automática.
+   inmutable. `simulated` no confirma impresión. BE04 acepta un resultado con la
+   prueba del intento aunque la impresora se haya retirado o cambiado de titular.
+
+## Fases del diario
+
+Cada intento tiene una sola entrada por entorno e impresora. La fase se confirma
+en disco antes de la llamada que la sigue.
+
+| Fase | Se confirma antes de | Puede haber bytes enviados | Cómo termina |
+|---|---|---|---|
+| `claim` | claim (con `requestId`) | No | 204 o snapshot vencido: termina. 401/403/404/409/422, snapshot inválido o intento ya terminado: se descarta. Respuesta perdida: se repite el mismo `requestId`. Cambio de titularidad o sesión: se descarta. Nunca `uncertain` ni `quarantined`. |
+| `starting` | start y renew | No | Start rechazado o 401/403: se descarta. Cualquier otra interrupción (respuesta perdida, lease inválido, titularidad perdida, caída del proceso, 409 al renovar): recibo `fail` con `definitelyNotSent`. Nunca `uncertain` ni `quarantined`. |
+| `sending` | la única llamada al simulador | Sí, desde aquí | Lease, vencimiento o titularidad vencidos antes de llamar: `fail` con `definitelyNotSent`. Resultado `accepted`: `ack`; `definitelyNotSent`: `fail`; otro resultado, excepción o caída: `uncertain`. |
+| `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain`: pasa a `uncertain`. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista o no aparezca (AC10). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio de titularidad de un recibo que no es `fail`: `quarantined`. |
+| `uncertain` | — | Quizás | Bloqueo persistente: BE04 tiene el trabajo `uncertain` para este intento. Solo lo libera la regla de resolución. |
+| `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, generación distinta, serie o puerto ambiguos, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
+
+Un bloqueo `uncertain` o `quarantined` impide reservas para su impresora y su
+serie en ambos entornos (D20), incluido un residuo de capacitación sobre una
+serie compartida con producción.
+
+## Regla de resolución (U2)
+
+En cada ciclo de inventario, después de un heartbeat correcto y dentro de la
+misma barrera sin credencial, el agente consulta `POST /api/print-agents/attempts`
+con los intentos bloqueados de ese entorno (como máximo 32 por lectura, 5 s de
+espera). Solo pregunta por entradas del mismo origen y del mismo `agentId` que la
+sesión vigente. Si algo sigue bloqueado o la lectura falla, espera más antes de
+volver a preguntar (10 s duplicando hasta 160 s, con fracción aleatoria); al
+liberar todo vuelve al ritmo normal. Una persona que resuelve en Trazamar puede
+tardar hasta unos 4 minutos en verse reflejada.
+
+Una entrada se libera (intento marcado como terminado, impresora y serie libres)
+solo si la respuesta es válida y cerrada, corresponde al mismo intento y al mismo
+trabajo, y ese trabajo ya **no** está `claimed`, `printing` o `uncertain` con
+este intento: una persona lo resolvió (`confirmed` o `failed`), o BE04 lo volvió
+a poner en cola, lo falló, lo venció o lo asignó a otro intento. Con
+`found: false`, otro trabajo, un estado desconocido, una respuesta malformada,
+un error HTTP o sin respuesta, el bloqueo se mantiene. Liberar nunca reenvía: el
+intento queda terminado y un claim que lo repita se descarta sin enviar.
+
+Identidad tras un nuevo vínculo: BE04 identifica al agente por instalación. Volver
+a vincular la misma instalación conserva la fila del agente (nueva sesión y nueva
+credencial), y la credencial nueva puede leer los intentos de la sesión anterior,
+así que las entradas viejas siguen la misma regla. Límites y acción del operador:
+
+- Si el registro devuelve otro `agentId` (por ejemplo, la base de BE04 se
+  restauró o es otro entorno), las entradas viejas nunca se consultan ni se
+  liberan.
+- Si BE04 responde `found: false` para un intento (base restaurada, otro
+  entorno), la entrada no se libera.
+- Si se quitó el perfil de capacitación, sus residuos no se pueden consultar y
+  siguen bloqueando esa serie también para producción.
+
+En esos casos, primero verificar en la impresora y en Trazamar qué se imprimió;
+luego volver a configurar el perfil que falta para que la regla lo resuelva o,
+como último recurso, reiniciar el diario (nueva instalación y nuevo vínculo, se
+pierden los contadores y el `installationId`).
 
 Validación: `node --test tests/*.test.js` y `npm run test-parser`.

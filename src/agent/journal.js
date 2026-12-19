@@ -253,6 +253,26 @@ function openJournal({ directory, key }) {
       check();
       return !!state.finished[`${env}:${attemptId}`];
     },
+    // Persistent blocks awaiting a BE04 or human resolution (U2).
+    blocked(env) {
+      check();
+      return Object.values(state.attempts).filter(record => record.env === env && record.proof &&
+        ['uncertain', 'quarantined'].includes(record.phase)).map(record => structuredClone(record));
+    },
+    // Release only still-blocked records of these attempts, in one commit. The
+    // attempt stays finished: a replayed claim of it is never sent again.
+    release(env, attemptIds) {
+      check();
+      let changed = false;
+      for (const [key, record] of Object.entries(state.attempts)) {
+        if (record.env !== env || !['uncertain', 'quarantined'].includes(record.phase) ||
+            !attemptIds.includes(record.proof?.attemptId)) continue;
+        state.finished[`${env}:${record.proof.attemptId}`] = true;
+        delete state.attempts[key];
+        changed = true;
+      }
+      if (changed) commit();
+    },
     finish(record, status) {
       check();
       if (record.proof) state.finished[`${record.env}:${record.proof.attemptId}`] = true;

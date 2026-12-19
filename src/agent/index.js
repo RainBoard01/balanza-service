@@ -6,6 +6,7 @@ const { version } = require('../../package.json');
 const windowsStore = require('./windows-store');
 const { createDiscovery } = require('./discovery');
 const { scriptedTransport, loopbackTransport, trustedTransport, isLoopback } = require('./simulation-transport');
+const { settled } = require('./resolution');
 
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
 
@@ -145,6 +146,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   function connection([env, origin]) {
     let running;
     const retry = backoff();
+    const resolution = backoff();
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
     inventories.set(env, inventory);
 
@@ -214,11 +216,33 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return 'relink';
       if (result) journal?.quarantine(env, result.owners, result.claimed, result.observed);
+      if (state === 'online' && !shutdown) await resolve(registration);
       await store.write(env, { ...marker, registration });
       if (!shutdown) inventory.publish(result);
       // A failed restoration must expose the marker on the very next tick.
       if (state === 'offline') retry.fail();
       return state;
+    }
+
+    // U2: one bounded read (5 s, at most 32 attempts) after a good heartbeat,
+    // inside the same token-free fence. Backs off while anything stays blocked
+    // or the read fails. Only this installation's records are asked about: BE04
+    // scopes attempts by agent, which a relink of the same installation keeps.
+    async function resolve({ agentId, agentToken, sessionGeneration }) {
+      if (!journal || !resolution.ready()) return;
+      const held = journal.blocked(env).filter(record => record.origin === origin && record.agentId === agentId)
+        .slice(0, 32);
+      if (!held.length) return resolution.reset();
+      let released = [];
+      try {
+        const response = await post('attempts', { sessionGeneration,
+          attemptIds: held.map(record => record.proof.attemptId) }, agentToken);
+        if (response.status === 200) released = settled(await json(response, 16384), held);
+        else response.body?.cancel().catch(() => {});
+      } catch { /* doubt: keep every block */ }
+      if (released.length) journal.release(env, released);
+      if (released.length === held.length) resolution.reset();
+      else resolution.fail();
     }
 
     async function heartbeat({ agentToken, sessionGeneration }) {
