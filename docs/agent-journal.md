@@ -121,7 +121,12 @@ simulación: no protege contra la restauración de un backup ni contra un disco
 que mienta sobre fsync.
 
 El origen queda reservado a su perfil: cambiarlo de entorno no reinicia la
-secuencia ni permite eludir la revocación. La credencial queda guardada durante
+secuencia ni permite eludir la revocación. Un origen configurado distinto del
+guardado (o tomado del otro perfil) deja el perfil `blocked` con
+`originChanged`, sin solicitudes y sin detener el servicio; solo un código nuevo
+para ese origen lo mueve (`rebind`), y solo si ningún registro del diario es de
+ese perfil con otro origen ni de otro perfil con ese origen (JD-B-102,
+[agent-config.md](agent-config.md#cambiar-el-servidor-de-un-perfil-jd-b-102)). La credencial queda guardada durante
 las solicitudes de intento (L38): no hay escrituras del perfil alrededor de
 ellas. Un 401/403 persiste primero un rechazo sin token (`revoked`) y recién
 entonces sigue el intento (descarte o cuarentena); si esa escritura falla, el
@@ -357,7 +362,11 @@ guardada tras un 409 al inventario), `environment.gate` (`reason`: `allowed`,
 `unknown` o `notAllowed`; `environment`: el `ENVIRONMENT_ID` del backend),
 `journal.quarantine` y `journal.drop` (`reason`: `session`, `device`,
 `ambiguous` o `generation`), `journal.release`, `journal.recover` y
-`journal.error` (`code`) y `agent.state` (F2: `status` del ciclo y `reason`;
+`journal.error` (`code`), `agent.link` (F6b: resultado de una entrega de
+código, `status` `linked`, `rejected`, `alreadyLinked` o `failed` y `reason`
+`register`, `code`, `http`, `unreachable`, `response`, `store`, `inbox` u
+`openRecords`; `reason=result` en `error` si no se pudo escribir
+`<perfil>.link-result`) y `agent.state` (F2: `status` del ciclo y `reason`;
 se registra al cambiar el estado o el motivo y otra vez cada hora sin cambios,
 salvo `online`). `agent.state`: `online` (info); `offline` (warn) con `reason`
 `unreachable` (sin respuesta), `http` (más `http`) o `response` (respuesta
@@ -365,7 +374,7 @@ inválida); `unlinked` (warn) con `noProfile`; `relink` (warn) con `register`
 (más `http` o `errorCode`), `noSession`, `heartbeat`, `discover`, `attempts` o
 `attempt` (el rechazo guardado); `blocked` (error) con `store` (más `errorCode`:
 `STORE_UNAVAILABLE`, `STORE_EMPTY_OUTPUT` o `STORE_INVALID_JSON`),
-`duplicateOrigin`, `origin`, `identity`, `profileMismatch`, `sequence`, `inbox`,
+`duplicateOrigin`, `origin`, `identity`, `profileMismatch`, `originChanged`, `sequence`, `inbox`,
 `session` o `unexpected`. Solo pasan los campos `env`, `printerId`, `jobId`,
 `attemptId`, `phase`, `action`, `status`, `outcome`, `reason`, `errorCode`,
 `http`, `count`, `code` y `environment`, con números, booleanos o textos de

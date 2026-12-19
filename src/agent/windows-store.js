@@ -103,6 +103,11 @@ function cached({ store = module.exports, stat = statFile } = {}) {
       if (!value?.revoked) profiles.set(env, JSON.stringify(value));
       return result;
     },
+    async archive(env) {
+      profiles.delete(env);
+      return store.archive(env);
+    },
+    result: (env, value) => store.result(env, value),
   };
 }
 
@@ -112,6 +117,10 @@ module.exports = {
   read: env => invoke('read', env),
   take: env => invoke('take', env),
   write: (env, value) => invoke('write', env, value),
+  // JD-B-102: <env>.dpapi renamed to <env>.dpapi.archived-<UTC time> in the same folder (never deleted).
+  archive: env => invoke('archive', env),
+  // V2: <env>.link-result, plain JSON without secrets for the Link phase (service-lifecycle.ps1).
+  result: (env, value) => invoke('result', env, value),
   // { directory, key }: %ProgramData%\TrazamarAgent\journal and its DPAPI-sealed key (base64).
   journal: () => invoke('journal'),
   aclProbe,

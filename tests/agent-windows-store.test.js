@@ -109,7 +109,7 @@ test('agent: a store error blocks the cycle and is logged once with its code; nu
   const saved = [];
   const replies = {
     identity: JSON.stringify(installationId), read: '', take: '',
-    write: ({ value }) => { saved.push(value); return 'true'; },
+    write: ({ value }) => { saved.push(value); return 'true'; }, result: 'true',
   };
   const { store } = fakeStore(t, replies);
   const { agent, entries, routes } = agentOn(store, route =>
@@ -134,8 +134,10 @@ test('agent: a store error blocks the cycle and is logged once with its code; nu
   assert.deepEqual(saved.at(-1), { env: 'production', origin, installationId, registration });
   replies.read = '';
   assert.deepEqual(await agent.tick(), { production: 'blocked' });
-  assert.deepEqual(entries.slice(-3), [state('warn', 'unlinked', { reason: 'noProfile' }), state('info', 'online'), empty]);
-  assert.equal(entries.length, 5);
+  // V2: the exchange's result is logged too (agent.link), never the code.
+  const linked = { level: 'info', event: 'agent.link', env: 'production', status: 'linked', reason: 'register' };
+  assert.deepEqual(entries.slice(-4), [state('warn', 'unlinked', { reason: 'noProfile' }), linked, state('info', 'online'), empty]);
+  assert.equal(entries.length, 6);
 });
 
 test('agent: a rejection that cannot be stored is logged once and retried before any request', async t => {
@@ -200,7 +202,8 @@ test('agent: an unreachable backend is logged when it starts, when the cause cha
 test('agent: blocked and relink name their reason', async t => {
   const other = { env: 'production', origin: 'https://other.invalid', installationId, registration };
   const cases = [
-    [memoryStore(other), 'blocked', 'error', { reason: 'profileMismatch' }],
+    [memoryStore({ ...other, origin, installationId: randomUUID() }), 'blocked', 'error', { reason: 'profileMismatch' }],
+    [memoryStore(other), 'blocked', 'error', { reason: 'originChanged' }],
     [memoryStore(undefined, { origin: 'https://other.invalid', code: '00001234' }), 'blocked', 'error', { reason: 'inbox' }],
     [memoryStore({ env: 'production', origin, installationId, registration, sequence: -1 }), 'blocked', 'error', { reason: 'sequence' }],
     [memoryStore({ env: 'production', origin, installationId, registration: { ...registration, agentToken: 'x' } }), 'blocked', 'error', { reason: 'session' }],
@@ -210,7 +213,7 @@ test('agent: blocked and relink name their reason', async t => {
   for (const [store, status, level, data] of cases) {
     const { agent, entries } = agentOn(store, () => new Response('{}', { status: 400 }));
     assert.deepEqual(await agent.tick(), { production: status });
-    assert.deepEqual(entries, [state(level, status, data)], JSON.stringify(data));
+    assert.deepEqual(entries.filter(e => e.event === 'agent.state'), [state(level, status, data)], JSON.stringify(data));
   }
   const identity = { ...memoryStore(), identity: async () => 'not-a-uuid' };
   const { agent, entries } = agentOn(identity, heartbeat);
@@ -312,6 +315,25 @@ test('D9: cached store reads once, re-reads after a failed write or a rejection,
   await cached.read('training');
   assert.deepEqual(operations(), ['write:production', 'read:production', 'write:production', 'read:production',
     'read:training']);
+});
+
+// V2 / JD-B-102: the link result and the archive are their own operations; an archive drops the cached profile.
+test('windows store: link result and archive reach profile-store.ps1; an archived profile is read again', async t => {
+  const profile = { env: 'production', origin, installationId, registration };
+  const replies = { read: () => JSON.stringify(profile), archive: 'true', result: 'true' };
+  const { store, calls } = fakeStore(t, replies);
+  const cached = store.cached();
+  await cached.read('production');
+  const value = { profile: 'production', status: 'rejected', reason: 'code', at: new Date(0).toISOString() };
+  assert.equal(await cached.result('production', value), true);
+  assert.equal(await cached.archive('production'), true);
+  replies.read = 'null';
+  assert.equal(await cached.read('production'), null);
+  assert.deepEqual(calls.map(call => [call.operation, call.env, call.value]),
+    [['read', 'production', undefined], ['result', 'production', value], ['archive', 'production', undefined],
+      ['read', 'production', undefined]]);
+  replies.archive = null;
+  await assert.rejects(cached.archive('production'), { code: 'STORE_UNAVAILABLE' });
 });
 
 // D9 (T9c): each 10 s cycle spawned 3 powershell.exe (read, take, sequence

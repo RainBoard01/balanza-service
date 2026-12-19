@@ -16,7 +16,9 @@ $ErrorActionPreference = 'Stop'
 # auto), 41 previous version could not be restored, the marked new root is kept, 42 undo failed while the service is still
 # running (start disabled), 43 as 41 but the service is not running, 44 as 42 but start could NOT be disabled, 1 other. 26 is retired.
 # Link (T8b): 50 cancelled or not 8 digits, 51 agent not enabled or no origin for that profile, 52 a delivery is already
-# pending, 53 agent folder missing or not safe, 54 delivery not written; after the delivery, the codes of Restart.
+# pending, 53 agent folder missing or not safe, 54 delivery not written, 55 a stored session not confirmed revoked; after the
+# delivery, the codes of Restart, then the agent's result (F6b): 0 linked, 56 code wrong or expired, 57 installation still
+# linked in that Trazamar, 58 open jobs of the profile's previous server, 59 not confirmed within 60 s.
 # Begin service adapters
 function Read-ServiceCode {
     & "$env:SystemRoot\System32\sc.exe" query BalanzaService | Out-Null
@@ -480,13 +482,25 @@ function Read-LinkCode {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer); $secure.Dispose() }
 }
 function Test-LinkPending($Env) { Test-Path -LiteralPath (Join-Path $AgentDir "$Env.inbox") }
+# F6b: a stored profile (possibly a working session) and the confirmation that it was revoked in Trazamar.
+function Test-LinkSession($Env) { Test-Path -LiteralPath (Join-Path $AgentDir "$Env.dpapi") }
+function Read-LinkConfirm {
+    Read-Host 'Este perfil ya tiene una sesion guardada. Si sigue activa, revocala primero en Trazamar (Agentes). Escribe SI si ya la revocaste'
+}
+# The agent writes <profile>.link-result (no code, no secret) for the delivery it took; $null until then.
+function New-LinkDelivery { [guid]::NewGuid().ToString('N') }
+function Read-LinkResult($Env) {
+    try { Get-Content -Raw -LiteralPath (Join-Path $AgentDir "$Env.link-result") | ConvertFrom-Json } catch { $null }
+}
+function Wait-LinkInterval { Start-Sleep -Seconds 1 }
+function Show-LinkWait { Write-Host 'Codigo entregado. Esperando la respuesta del agente (hasta 60 s)...' }
 # docs/agent-profiles.md: { origin, code } published atomically next to the profiles, never over a pending one. The file gets
 # its own descriptor at creation (owner Administrators, protected, SYSTEM and Administrators only), as profile-store requires.
-function Publish-LinkCode($Env, $Origin, $Code) {
+function Publish-LinkCode($Env, $Origin, $Code, $Delivery) {
     $temp = Join-Path $AgentDir ([guid]::NewGuid().ToString('N') + '.tmp')
     $security = [Security.AccessControl.FileSecurity]::new()
     $security.SetSecurityDescriptorSddlForm('O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)')
-    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject ([ordered]@{ origin = $Origin; code = $Code })))
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject ([ordered]@{ origin = $Origin; code = $Code; delivery = $Delivery })))
     $published = $false
     try {
         $stream = [IO.FileStream]::new($temp, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::Write,
@@ -527,6 +541,8 @@ $BackupSddl = 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 # T8b (L58): NSSM waits this long after Ctrl+C (and after WM_CLOSE and WM_QUIT) before ending node.exe, so the print agent
 # drains (15 s, cut at 18 s) and the service exits by itself (19.5 s, src/index.js). Set in Fresh and in Upgrade.
 $StopWindowMs = 20000
+# F6b: after the restart the Link phase waits this many one-second reads for the agent's result.
+$LinkWaitSeconds = 60
 $AgentSids = @('S-1-5-18', $AdminSid)
 # After Confirm-Running the service must stay Running for this many one-second samples with the same
 # child process; a configured loopback port must accept at least once within that window.
@@ -886,12 +902,41 @@ function Invoke-Link($Root) {
     if ($origin -isnot [string] -or $origin -cnotmatch '^https://[^\s/"\\]+\z') { Stop-Lifecycle 51 "no origin for $profileName" }
     if (!(Test-AgentRoot (Read-AgentRoot))) { Stop-Lifecycle 53 'agent folder missing or not safe' }
     if (Test-LinkPending $profileName) { Stop-Lifecycle 52 "$profileName delivery pending" }
+    # F6b (V2): the API refuses a code while the installation is linked (409); the admin revokes it in Trazamar first.
+    if ((Test-LinkSession $profileName) -and [string](Read-LinkConfirm) -notmatch '^\s*si\s*\z') {
+        Stop-Lifecycle 55 "$profileName session not confirmed revoked"
+    }
     $code = Read-LinkCode
+    $delivery = New-LinkDelivery
     try {
         if ($code -isnot [string] -or $code -cnotmatch '^[0-9]{8}\z') { Stop-Lifecycle 50 'code is not 8 digits' }
-        try { Publish-LinkCode $profileName $origin $code }
+        try { Publish-LinkCode $profileName $origin $code $delivery }
         catch { if (Test-LinkPending $profileName) { Stop-Lifecycle 52 "$profileName delivery pending" }; Stop-Lifecycle 54 'delivery not written' }
     } finally { $code = $null }
+    return @{ Env = $profileName; Delivery = $delivery }
+}
+# F6b (V2): after the restart, the agent's own result for this delivery: 0 linked, 56 code refused (wrong or expired),
+# 57 installation still linked, 58 open jobs of the previous server, 59 anything else or nothing within the wait.
+function Wait-LinkResult($Link) {
+    Show-LinkWait
+    for ($i = 0; $i -lt $LinkWaitSeconds; $i++) {
+        if ($i) { Wait-LinkInterval }
+        $result = Read-LinkResult $Link.Env
+        if (!$result -or [string]$result.delivery -cne $Link.Delivery) { continue }
+        $status = [string]$result.status
+        $reason = [string]$result.reason
+        if ($status -cnotmatch '^[A-Za-z]{1,40}\z' -or $reason -cnotmatch '^[A-Za-z]{1,40}\z') { break }
+        Write-LifecycleLog "LINK $($Link.Env) $status $reason"
+        switch -CaseSensitive ($status) {
+            'linked' { return 0 }
+            'rejected' { return 56 }
+            'alreadyLinked' { return 57 }
+            'failed' { if ($reason -ceq 'openRecords') { return 58 } }
+        }
+        return 59
+    }
+    Write-LifecycleLog "LINK $($Link.Env) not confirmed"
+    return 59
 }
 function Fail-Health($Detail) {
     Write-LifecycleLog "HEALTH $Detail"
@@ -954,7 +999,7 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
             Assert-NoLinks $Root
             Assert-SafeTree $Root $sid
         }
-        if ($Phase -eq 'Link') { Invoke-Link $Root }
+        if ($Phase -eq 'Link') { $link = Invoke-Link $Root }
         if ($Phase -in 'Prepare','Uninstall','Restart','Link') {
             Stop-ForPhase $Phase
             if ($Phase -eq 'Uninstall') {
@@ -991,6 +1036,7 @@ function Invoke-Lifecycle($Phase, $Root, $BackupDir) {
     }
     Invoke-Nssm start BalanzaService
     Confirm-Running
+    if ($Phase -eq 'Link') { return Wait-LinkResult $link }
     return 0
 }
 # End lifecycle decisions

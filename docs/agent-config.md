@@ -61,6 +61,29 @@ valor o su ausencia la deja apagada. Con el adaptador simulador ningún trabajo
 llega a una impresora: la variable solo cambia la regla de reserva de serie de
 la capacitación (ver [AG03](agent-journal.md#planificación-por-serie-d20)).
 
+## Cambiar el servidor de un perfil (JD-B-102)
+
+Cada perfil queda atado al origen con el que se vinculó (perfil guardado y
+diario). Si `origins` cambia con «Configurar» (otro servidor, o el mismo origen
+pasado de `training` a `production` o al revés), ese perfil queda `blocked` con
+`agent.state reason=originChanged` (al cambiar y cada hora), no envía nada y el
+servicio sigue arrancando. Los registros de intentos del origen anterior le
+pertenecen a ese backend: solo él puede resolverlos.
+
+1. Antes de cambiar: con el servidor anterior todavía configurado, resuelve en
+   ese Trazamar los trabajos inciertos de esta PC y espera a que el agente los
+   libere (`journal.release` en `logs\service.log`, unos 20 s).
+2. Cambia `origins` con «Configurar» y usa «Reiniciar Servicio».
+3. «Vincular» con un código del servidor nuevo. El agente lo acepta solo si el
+   diario no tiene registros abiertos del origen anterior de ese perfil (ni de
+   otro perfil con el origen nuevo): entonces archiva el perfil anterior
+   (`<perfil>.dpapi.archived-<fecha UTC>` en `%ProgramData%\TrazamarAgent`, nunca
+   se borra) y se registra. Si quedan registros abiertos, rechaza el código sin
+   enviarlo (resultado `failed`/`openRecords`, código 58 del lanzador): vuelve a
+   poner el servidor anterior, resuélvelos (paso 1) y repite (el mismo código
+   sirve mientras no venza).
+4. Revoca la PC en el Trazamar anterior si ya no la usará.
+
 ## Barrera de entorno (L58-2, falla cerrada)
 
 Con el simulador el agente puede hablar con backends HTTPS reales que **no**

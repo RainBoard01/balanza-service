@@ -3,7 +3,7 @@
 # the SHA-256 of the project file that would run elevated against lanzador-manifiesto.txt, written by the
 # installer into the same root. The launcher itself never runs elevated: only the verified helper or the system
 # Notepad do. Exit codes: 0 done, 2 refused (file, manifest or folder), 3 no administrator permission,
-# otherwise the code of service-lifecycle.ps1 -Phase Restart or -Phase Link (50-54 there, docs/soporte-instalador.md).
+# otherwise the code of service-lifecycle.ps1 -Phase Restart or -Phase Link (50-59 there, docs/soporte-instalador.md).
 param([ValidateSet('Configurar','Reiniciar','Vincular')][string]$Accion)
 $ErrorActionPreference = 'Stop'
 
@@ -93,12 +93,17 @@ function Invoke-Launcher($Accion, $Root) {
 }
 function Get-LinkText($Code) {
     switch ($Code) {
-        0 { 'Codigo entregado al agente de impresion y servicio reiniciado. En unos segundos el equipo aparece en Trazamar.' }
+        0 { 'Listo: codigo entregado, servicio reiniciado y equipo vinculado. En unos segundos aparece en linea en Trazamar.' }
         50 { 'No se entrego nada: se cancelo o el codigo no tiene ocho digitos. Vuelve a intentarlo.' }
         51 { 'No se entrego nada: el agente no esta activado (agent.enabled) o no tiene direccion para ese perfil. Usa Configurar primero.' }
         52 { 'No se entrego nada: ya hay un codigo pendiente para ese perfil. Espera unos segundos con el servicio en marcha y vuelve a intentarlo.' }
         53 { 'No se entrego nada: falta la carpeta protegida %ProgramData%\TrazamarAgent o no es segura. Pide a un administrador que reinstale Balanza Service.' }
         54 { 'No se pudo guardar el codigo. No se reinicio el servicio. Vuelve a intentarlo.' }
+        55 { 'No se entrego nada: este perfil ya tiene una sesion guardada. Si sigue activa, revocala primero en Trazamar (Agentes) y vuelve a intentarlo respondiendo SI.' }
+        56 { 'No se vinculo: el codigo esta mal escrito o ya vencio. Pide un codigo nuevo en Trazamar y vuelve a intentarlo. El equipo sigue como estaba.' }
+        57 { 'No se vinculo: este equipo todavia esta vinculado en ese Trazamar. Revocalo alli primero (Agentes), pide un codigo nuevo y vuelve a intentarlo. El equipo sigue como estaba.' }
+        58 { 'No se vinculo: quedan trabajos de impresion sin resolver del servidor anterior de este perfil. Vuelve a poner ese servidor con Configurar, resuelvelos en ese Trazamar y repite (soporte: Cambiar el servidor de un perfil).' }
+        59 { 'No se pudo confirmar el vinculo en 60 segundos. Revisa las lineas [agente] de logs\service.log y el estado del equipo en Trazamar.' }
         default { "No se pudo vincular o reiniciar BalanzaService (codigo $Code). Muestra este codigo a un administrador." }
     }
 }

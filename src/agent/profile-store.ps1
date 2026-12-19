@@ -174,9 +174,20 @@ function Execute($request) {
         [IO.File]::Delete($file)
         return $data
     }
+    if ($request.operation -eq 'result') {
+        # V2: the Link phase reads it as an administrator; no code or credential ever reaches it.
+        $file = Join-Path $root "$name.link-result"
+        Save-File $file ([Text.Encoding]::UTF8.GetBytes((ConvertTo-StoreJson $request.value))) ($null -ne (Find-File $file))
+        return $true
+    }
     Add-Type -AssemblyName System.Security
     $file = Join-Path $root "$name.dpapi"
     $existing = Find-File $file
+    if ($request.operation -eq 'archive') {
+        # JD-B-102: renamed inside the protected folder, never deleted; identity ignores the archive.
+        if ($existing) { [IO.File]::Move($file, "$file.archived-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')) }
+        return $true
+    }
     $entropy = [Text.Encoding]::UTF8.GetBytes("TrazamarAgent:$name")
     $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
     if ($request.operation -eq 'read') {

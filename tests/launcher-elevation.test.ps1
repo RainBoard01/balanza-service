@@ -108,7 +108,8 @@ try {
     Assert-True ($elevations[0].Arguments -ceq ('-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -Phase Link -Root "' + $root + '"')) "link arguments $($elevations[0].Arguments)"
     Assert-True ($elevations[0].Wait -and $elevations[0].Visible) 'link waits in a visible window'
     Assert-True ($messages[-1] -match 'entregado' -and $messages[-1] -match 'reinici') "link message $($messages[-1])"
-    $expected = @{ 50 = 'ocho digitos'; 51 = 'Configurar'; 52 = 'pendiente'; 53 = 'TrazamarAgent'; 54 = 'No se pudo guardar'; 20 = 'codigo 20' }
+    $expected = @{ 50 = 'ocho digitos'; 51 = 'Configurar'; 52 = 'pendiente'; 53 = 'TrazamarAgent'; 54 = 'No se pudo guardar'; 20 = 'codigo 20'
+        55 = 'sesion guardada'; 56 = 'mal escrito o ya vencio'; 57 = 'todavia esta vinculado'; 58 = 'servidor anterior'; 59 = 'service\.log' }
     foreach ($exit in $expected.Keys) {
         Reset-Launcher; $exitCode = $exit
         $code = Invoke-Launcher 'Vincular' $root

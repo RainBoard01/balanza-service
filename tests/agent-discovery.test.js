@@ -407,8 +407,10 @@ test('synthetic codes are bound to their origin, consumed once and replaced only
   const agent = origin => createAgent({ origins: { production: origin }, store, request,
     discovery: { mode: 'simulator', adapter: createSimulator() } });
   assert.throws(() => store.relink('production', production, '12345678'), TypeError);
+  // JD-B-102: under another origin the delivery is consumed and reported, never sent; it is delivered again.
   assert.deepEqual(await agent(training).tick(), { production: 'blocked' });
   assert.deepEqual(request.history(), []);
+  store.relink('production', production, code);
   for (let i = 0; i < 2; i++) assert.deepEqual(await agent(production).tick(), { production: 'relink' });
   assert.equal(request.history().length, 1);
   assert.throws(() => store.relink('production', training, '12345678'), TypeError);

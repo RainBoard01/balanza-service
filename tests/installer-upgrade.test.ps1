@@ -99,10 +99,24 @@ function Read-AgentConfig($Root) { Record 'config-read'; if ($script:agentConfig
 function Read-LinkProfile { $script:linkProfile }
 function Read-LinkCode { Record 'ask-code'; $script:linkCode }
 function Test-LinkPending($Env) { $script:pendingLinks -contains $Env }
-function Publish-LinkCode($Env, $Origin, $Code) {
+function Publish-LinkCode($Env, $Origin, $Code, $Delivery) {
     if ($script:publishRace) { $script:pendingLinks += $Env }   # another delivery landed first
     Record 'publish-code'
-    $script:published = @($Env, $Origin, $Code)
+    $script:published = @($Env, $Origin, $Code, $Delivery)
+}
+function Test-LinkSession($Env) { $script:linkSessions -contains $Env }
+function Read-LinkConfirm { Record 'ask-confirm'; $script:linkConfirm }
+function New-LinkDelivery { $script:delivery }
+function Show-LinkWait { Record 'wait-result' }
+function Wait-LinkInterval { $script:linkWaits++ }
+# One element per read; the last one repeats.
+function Read-LinkResult($Env) {
+    $script:resultReads++
+    if ($Env -ne $script:published[0]) { throw "result read for $Env" }
+    $script:linkResults[[Math]::Min($script:resultReads, $script:linkResults.Count) - 1]
+}
+function LinkResult($status, $reason = 'register', $delivery = $script:delivery) {
+    [pscustomobject]@{ profile = 'production'; status = $status; reason = $reason; at = '2026-12-19T00:00:00.000Z'; delivery = $delivery }
 }
 function Read-AgentRoot { if ($script:agentUnreadable) { throw 'Denied' }; $script:agentEntry }
 function New-AgentRoot {
@@ -177,6 +191,8 @@ function Reset-State {
     $script:agentEntry = $agentSafe; $script:agentSquat = $null; $script:agentUnreadable = $false; $script:nssm = @()
     $script:agentConfig = [pscustomobject]@{ agent = [pscustomobject]@{ enabled = $true; origins = [pscustomobject]@{ production = 'https://staging.example.com' } } }
     $script:agentConfigFails = $false; $script:linkProfile = '1'; $script:linkCode = '01234567'; $script:pendingLinks = @(); $script:publishRace = $false; $script:published = $null
+    $script:LinkWaitSeconds = 3; $script:delivery = 'd' * 32; $script:linkSessions = @(); $script:linkConfirm = $null; $script:linkWaits = 0; $script:resultReads = 0
+    $script:linkResults = @((LinkResult 'linked'))
 }
 # A root the helper created: marker present and the tree safe, so Prepare upgrades in place.
 function Set-Marked { $script:state['marker.txt'] = @('1|100', 'C:\Scale'); $script:tree = $safeTree }
@@ -420,14 +436,15 @@ Reset-State; Set-Marked; $failOnce = @('set'); Check Upgrade 29 'verify,set,roll
 
 # ---- T8b link helper (Link phase, run elevated by lanzador.ps1 -Accion Vincular): verify like Restart, deliver once, restart ----
 function Assert-CodeNotLogged { if (($script:logLines -join "`n") -match '01234567|7654321') { throw "code logged: $logLines" } }
-$linked = 'verify,config-read,ask-code,publish-code,stop,stopped,start,running'
+$linked = 'verify,config-read,ask-code,publish-code,stop,stopped,start,running,wait-result'
 Reset-State; $tree = $safeTree; Check Link 0 $linked
-if (($published -join '|') -ne 'production|https://staging.example.com|01234567') { throw "published: $published" }
+if (($published -join '|') -ne "production|https://staging.example.com|01234567|$delivery") { throw "published: $published" }
+if ($resultReads -ne 1 -or $linkWaits -ne 0 -or $logLines -notcontains 'LINK production linked register') { throw "result: $resultReads $linkWaits $logLines" }
 Assert-CodeNotLogged
-Reset-State; $tree = $safeTree; $status = 'Stopped'; Check Link 0 'verify,config-read,ask-code,publish-code,stopped,start,running'
+Reset-State; $tree = $safeTree; $status = 'Stopped'; Check Link 0 'verify,config-read,ask-code,publish-code,stopped,start,running,wait-result'
 Reset-State; $tree = $safeTree; $linkProfile = '2'; $agentConfig.agent.origins | Add-Member training 'https://training.example.com'
 Check Link 0 $linked
-if (($published -join '|') -ne 'training|https://training.example.com|01234567') { throw "published: $published" }
+if (($published -join '|') -ne "training|https://training.example.com|01234567|$delivery") { throw "published: $published" }
 # Agent not enabled (absent, false, a string) or no origin for the chosen profile: 51, nothing asked, written or restarted.
 foreach ($config in @([pscustomobject]@{}, [pscustomobject]@{ agent = [pscustomobject]@{ enabled = $false; origins = $agentConfig.agent.origins } },
         [pscustomobject]@{ agent = [pscustomobject]@{ enabled = 'true'; origins = $agentConfig.agent.origins } })) {
@@ -454,6 +471,31 @@ Reset-State; Check Link 20 'verify'
 Reset-State; $code = 1060; Check Link 23 ''
 Reset-State; $tree = $safeTree; $fail = 'start'; Check Link failure 'verify,config-read,ask-code,publish-code,stop,stopped,start'
 if (!$published) { throw 'delivery lost on a failed restart' }
+# F6b (V2): the TRUE outcome of this delivery, read from the agent's result; only a result naming this delivery counts.
+foreach ($case in @(@('rejected', 'code', 56), @('alreadyLinked', 'register', 57), @('failed', 'openRecords', 58),
+        @('failed', 'unreachable', 59), @('failed', 'http', 59), @('unknown', 'register', 59))) {
+    Reset-State; $tree = $safeTree; $linkResults = @((LinkResult $case[0] $case[1])); Check Link $case[2] $linked
+    if ($logLines -notcontains "LINK production $($case[0]) $($case[1])") { throw "result log: $logLines" }
+    Assert-CodeNotLogged
+}
+# A result of an earlier delivery, none, or a malformed one: not confirmed after exactly the bounded wait.
+foreach ($case in @(@($null, 3), @((LinkResult 'linked' 'register' ('e' * 32)), 3), @((LinkResult 'linked' 'register' $null), 3),
+        @((LinkResult 'linked x'), 1), @((LinkResult 'linked' ('r' * 41)), 1))) {
+    Reset-State; $tree = $safeTree; $linkResults = @($case[0]); Check Link 59 $linked
+    if ($resultReads -ne $case[1] -or $linkWaits -ne ($case[1] - 1) -or $logLines[-1] -ne 'LINK production not confirmed') { throw "unconfirmed: $resultReads $linkWaits $($logLines[-1])" }
+}
+Reset-State; $tree = $safeTree; $linkResults = @($null, (LinkResult 'alreadyLinked' 'register' ('e' * 32)), (LinkResult 'linked')); Check Link 0 $linked
+if ($resultReads -ne 3 -or $linkWaits -ne 2) { throw "waited $resultReads reads, $linkWaits waits" }
+# A stored session (it may still work): the code is asked only after the admin confirms it was revoked in Trazamar.
+foreach ($answer in 'SI', 'si', ' Si ') {
+    Reset-State; $tree = $safeTree; $linkSessions = @('production'); $linkConfirm = $answer
+    Check Link 0 'verify,config-read,ask-confirm,ask-code,publish-code,stop,stopped,start,running,wait-result'
+}
+foreach ($answer in '', 'no', 's', 'sii', $null) {
+    Reset-State; $tree = $safeTree; $linkSessions = @('production'); $linkConfirm = $answer; Check Link 55 'verify,config-read,ask-confirm'
+    if ($published) { throw 'delivered without confirmation' }
+}
+Reset-State; $tree = $safeTree; $linkSessions = @('training'); Check Link 0 $linked    # only the chosen profile's session counts
 
 # ---- Other phases with a registered service verify the tree and never change it ----
 Reset-State; $tree = $safeTree

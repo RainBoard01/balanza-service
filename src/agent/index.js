@@ -162,7 +162,11 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     if (!isJournal(configured) || synthetic || !simulation || !Array.isArray(allowed)) {
       throw new TypeError('El agente real requiere diario, simulador y entornos permitidos.');
     }
-    for (const [env, origin] of profiles) configured.initialize({ env, origin, installationId: configured.installationId });
+    for (const [env, origin] of profiles) {
+      // JD-B-102: an origin the other profile holds is reported by its cycles (originChanged), not thrown.
+      try { configured.initialize({ env, origin, installationId: configured.installationId }); }
+      catch (error) { if (error?.code !== 'ORIGIN_TAKEN') throw error; }
+    }
   } else if (simulation || synthetic || isLoopback(request)) {
     if (!synthetic || request === globalThis.fetch || !trustedTransport(request, profiles) ||
       !profiles.every(([, origin]) => testOrigin(origin))) {
@@ -261,42 +265,77 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       });
       const installationId = await identity;
       if (!uuid(installationId)) return outcome('blocked', 'identity');
-      const saved = await store.read(env);
-      if (saved && (saved.origin !== origin || saved.installationId !== installationId || saved.env !== env)) {
+      let saved = await store.read(env);
+      if (saved && (saved.installationId !== installationId || saved.env !== env)) {
         journal?.quarantine(env);
         return outcome('blocked', 'profileMismatch');
       }
+      // JD-B-102: the configured origin is not the stored profile's (changed with Configurar, or
+      // moved from the other profile). Its records stay with the old backend; only a code for the
+      // new origin moves the profile, and only while no record of the old origin is open.
+      const moved = (saved && saved.origin !== origin) || (journal && !journal.bound(env, origin));
+      if (moved) journal?.quarantine(env);
       const pending = await store.take(env);
+      if (moved && pending == null) return outcome('blocked', 'originChanged');
       const marker = { env, origin, installationId };
       profile = marker;
-      let registration = saved?.registration;
-      if (pending == null && saved?.sequence !== undefined) {
+      let registration = moved ? undefined : saved?.registration;
+      let fresh = false;
+      if (pending != null) {
+        const delivery = typeof pending.delivery === 'string' && /^[a-f\d]{32}$/.test(pending.delivery) ? pending.delivery : undefined;
+        const settle = (status, reason, data) => linkResult(delivery, status, reason, data);
+        if (pending.origin !== origin || typeof pending.code !== 'string' || !/^\d{8}$/.test(pending.code)) {
+          await settle('failed', 'inbox');
+          return outcome('blocked', 'inbox');
+        }
+        if (moved) {
+          if (journal?.open(env, origin)) {
+            await settle('failed', 'openRecords');
+            return outcome('blocked', 'originChanged');
+          }
+          try {
+            journal?.rebind(env, origin);
+            if (saved) await store.archive(env);
+          } catch (error) {
+            await settle('failed', 'store', { errorCode: storeCode(error) });
+            return storeFailure(error);
+          }
+          saved = undefined;
+        }
+        // V2 (JD-B-104, JD-A-107): until a valid 201 the stored profile and the journal stay as they
+        // are. Only a profile without one gets the recovery mark (relink after a lost exchange).
+        try {
+          if (!saved) await store.write(env, marker);
+        } catch (error) {
+          await settle('failed', 'store', { errorCode: storeCode(error) });
+          return storeFailure(error);
+        }
+        const answer = await exchange(installationId, pending.code);
+        if (answer.registration) {
+          try {
+            // A new session: the old one's records follow the relink rule.
+            journal?.quarantine(env);
+            await store.write(env, { ...marker, registration: answer.registration });
+            if (journal) marker.sequence = (await store.read(env)).sequence;
+          } catch (error) {
+            await settle('failed', 'store', { errorCode: storeCode(error) });
+            return outcome('relink', 'register', { errorCode: storeCode(error) });
+          }
+          registration = answer.registration;
+          fresh = true;
+          inventory.reset();
+          await settle('linked', 'register');
+        } else {
+          const data = answer.http && { http: answer.http };
+          await settle(answer.status, answer.reason, data);
+          if (!validSession(registration)) return outcome('relink', 'register', data);
+        }
+      }
+      if (!fresh && saved?.sequence !== undefined) {
         if (!Number.isSafeInteger(saved.sequence) || saved.sequence < 0 || saved.sequence === Number.MAX_SAFE_INTEGER) {
           return outcome('blocked', 'sequence');
         }
         marker.sequence = saved.sequence;
-      }
-      if (pending != null) {
-        if (pending.origin !== origin || typeof pending.code !== 'string' || !/^\d{8}$/.test(pending.code)) {
-          return outcome('blocked', 'inbox');
-        }
-        journal?.quarantine(env);
-        // Commit the recovery state before the one operation we must never repeat.
-        await store.write(env, marker);
-        try {
-          const response = await post('register', {
-            installationId, hostname: hostname ?? os.hostname(), version, protocolVersion: 1, code: pending.code,
-          });
-          if (response.status !== 201) {
-            await response.body?.cancel();
-            return outcome('relink', 'register', { http: response.status });
-          }
-          registration = await json(response);
-          if (!validSession(registration)) return outcome('relink', 'register');
-          await store.write(env, { ...marker, registration });
-          if (journal) marker.sequence = (await store.read(env)).sequence;
-          inventory.reset();
-        } catch (error) { return outcome('relink', 'register', { errorCode: storeCode(error) }); }
       }
       if (!registration) return saved ? outcome('relink', saved.revoked ?? 'noSession') : outcome('unlinked', 'noProfile');
       if (!validSession(registration)) return outcome('blocked', 'session');
@@ -345,6 +384,35 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       if (!shutdown) inventory.publish(result);
       if (state === 'offline') retry.fail();
       return state;
+    }
+
+    // V2: one code exchange. Only a valid 201 is a registration; anything else is the result to
+    // report (409: the installation is still active; 401/403: the code is wrong or expired).
+    async function exchange(installationId, code) {
+      let response;
+      try {
+        response = await post('register', { installationId, hostname: hostname ?? os.hostname(), version, protocolVersion: 1, code });
+      } catch { return { status: 'failed', reason: 'unreachable' }; }
+      const http = response.status;
+      if (http === 201) {
+        try {
+          const registration = await json(response);
+          if (validSession(registration)) return { registration };
+        } catch { /* malformed */ }
+        return { status: 'failed', reason: 'response', http };
+      }
+      response.body?.cancel().catch(() => {});
+      if (http === 409) return { status: 'alreadyLinked', reason: 'register', http };
+      return [401, 403].includes(http) ? { status: 'rejected', reason: 'code', http } : { status: 'failed', reason: 'http', http };
+    }
+
+    // V2: what the Link phase waits for (service-lifecycle.ps1 Wait-LinkResult), next to the profiles:
+    // never the code or a credential. A lost result only leaves the Link phase unconfirmed.
+    async function linkResult(delivery, status, reason, data) {
+      log(status === 'linked' ? 'info' : 'warn', 'agent.link', { env, status, reason, ...data });
+      try {
+        await store.result?.(env, { profile: env, status, reason, at: new Date().toISOString(), ...(delivery && { delivery }) });
+      } catch (error) { log('error', 'agent.link', { env, reason: 'result', errorCode: storeCode(error) }); }
     }
 
     // U2: one bounded read (5 s, at most 32 attempts) after a good heartbeat.

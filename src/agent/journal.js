@@ -274,13 +274,22 @@ function openJournal({ directory, key, platform = process.platform, durable = pl
     if (changed) commit();
   }
 
+  // JD-B-102: the origin is this profile's, or nobody's.
+  function bound(env, origin) {
+    return Object.values(state.profiles).every(prior => (prior.env === env) === (prior.origin === origin));
+  }
+  // Records of this profile under another origin, or of another profile under this origin: they
+  // belong to a backend this profile no longer (or not yet) talks to.
+  function open(env, origin) {
+    return Object.values(state.attempts).some(record => (record.env === env) !== (record.origin === origin));
+  }
+
   function write(env, profile, registration) {
     check();
     // An origin must not gain a fresh counter or bypass a credential fence
     // by reopening the same journal under the other environment name.
-    if (Object.values(state.profiles).some(prior =>
-      (prior.env === env) !== (prior.origin === profile.origin))) {
-      throw Error('El origen pertenece a otro perfil.');
+    if (!bound(env, profile.origin)) {
+      throw Object.assign(Error('El origen pertenece a otro perfil.'), { code: 'ORIGIN_TAKEN' });
     }
     const saved = structuredClone(profile);
     if (registration) {
@@ -329,6 +338,19 @@ function openJournal({ directory, key, platform = process.platform, durable = pl
         return { env, origin: profile.origin, installationId: state.installationId };
       }
       return structuredClone(prior);
+    },
+    bound(env, origin) { check(); return bound(env, origin); },
+    open(env, origin) { check(); return open(env, origin); },
+    // JD-B-102: a profile moves to a new origin (a new code was delivered for it) only without open
+    // records; another profile that held that origin loses it.
+    rebind(env, origin) {
+      check();
+      if (open(env, origin)) throw Error('Registros abiertos de otro origen.');
+      for (const [name, prior] of Object.entries(state.profiles)) {
+        if (name !== env && prior.origin === origin) delete state.profiles[name];
+      }
+      state.profiles[env] = { env, origin, installationId: state.installationId };
+      commit();
     },
     hasProduction() { check(); return !!state.profiles.production; },
     // Z1 (D20): a simulated training record never touched the printer, so it
