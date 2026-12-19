@@ -856,3 +856,32 @@ test('the logger receives only named scalar fields, never a token-sized or free-
   assert.deepEqual(entries, [{ level: 'info', event: 'attempt.claim', env: 'production', count: 2, http: 204, jobId: printerId }]);
   require('../src/agent/log').createLog(() => { throw Error('sink down'); })('info', 'x');
 });
+
+// T8a item 4: sendRaw is bounded (10 s abort, 11 s hard cap), below the 15 s
+// drain. A timeout after bytes may have left is `uncertain`; only the adapter
+// can prove no byte left (definitelyNotSent). Timers are scaled 1:200 here.
+for (const [fault, action, state] of [['hang', 'uncertain', 'uncertain'], ['hangPreSend', 'fail', 'queued'],
+  ['stuck', 'uncertain', 'uncertain']]) {
+  test(`a sendRaw that does not answer (${fault}) is reported ${action}`, async t => {
+    const real = setTimeout;
+    const delays = [];
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      if (ms >= 10000 && ms <= 11000) delays.push(ms);
+      return real(fn, ms >= 10000 && ms <= 11000 ? ms / 200 : ms, ...args);
+    });
+    const { agent, routes, adapter } = await setup(t)({ prod: work(printerId), trainees: null, faults: [fault] });
+    assert.equal(await agent.processOne('production', printerId), state);
+    assert.deepEqual(routes(), ['prod:claim', 'prod:start', 'prod:renew', `prod:${action}`]);
+    assert.equal(adapter.sendCount(), 1);
+    assert.deepEqual(delays.sort(), [10000, 11000]);
+    assert.equal(await agent.stop(), true);
+  });
+}
+
+test('a sendRaw that answers in time clears its timers and keeps its outcome', async t => {
+  const timers = t.mock.method(globalThis, 'clearTimeout');
+  const { agent, adapter } = await setup(t)({ prod: work(printerId), trainees: null });
+  assert.equal(await agent.processOne('production', printerId), 'simulated');
+  assert.equal(adapter.sendCount(), 1);
+  assert.ok(timers.mock.callCount() >= 2);
+});

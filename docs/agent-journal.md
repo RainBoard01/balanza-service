@@ -8,6 +8,9 @@ no arranca automáticamente, no abre perfiles Windows y no admite drivers reales
 privado creado con `mkdtemp` directamente en `os.tmpdir()` y una clave sintética
 aleatoria de 32 bytes. El arnés conserva la clave fuera del diario y la entrega
 por entrada estándar en cada reinicio. No incluirla en argumentos ni en logs.
+El camino real (T8a) abre el diario con `openJournal({ configured: true })` en
+`%ProgramData%\TrazamarAgent\journal`, con la clave sellada por DPAPI y la ACL
+del directorio verificada antes de abrir: ver [agent-config.md](agent-config.md#diario-y-clave).
 Sin estas opciones el almacén en memoria sigue disponible para discovery, pero
 no procesa trabajos. Tras `await agent.stop()` satisfactorio, llamar a
 `store.close()` antes de volver a abrir. Un almacén durable admite un solo agente.
@@ -42,8 +45,9 @@ siendo el anterior; el temporal `.writing-*` queda y lo elimina el arnés. Solo 
 perfiles, máximo por entorno/origen/agente/sesión, intentos y marcas de intentos
 finalizados. La prueba está en el mismo mensaje autenticado que su propietario,
 impresora, serie, binding, trabajo y resultado. Nunca se guarda el ZPL. El arnés
-es responsable de proteger el directorio y la clave; esto no implementa DPAPI,
-detección de restauración integral de backups ni soporte de producción.
+es responsable de proteger el directorio y la clave. En el camino real la clave
+la sella DPAPI y la ACL la verifica `aclProbe` (T8a); no hay detección de
+restauración integral de backups.
 
 Retención: las marcas de intentos terminados solo impiden reenviar un claim
 repetido de un intento ya tratado. BE04 repite un claim solo para el mismo
@@ -73,9 +77,11 @@ Notas de Windows que quedan para T8 (el diario es solo de simulación):
   que ese proceso termine. Tras una caída del servicio y un reinicio del equipo
   puede pasar; se resuelve cerrando ese proceso o reiniciando de nuevo. No se usa
   la hora de arranque del equipo para descartarlo porque depende del reloj local.
-- Sin `process.getuid` (Windows) no se comprueba dueño ni permisos del
-  directorio: el arnés debe crearlo con una ACL privada. El almacén real de T8
-  usa el perfil protegido de Windows, no este diario.
+- En Windows no hay dueño ni bits de permiso POSIX: un directorio configurado
+  (`configured: true`) solo se abre si la sonda de ACL devuelve `true`
+  (propietario SYSTEM/Administradores/TrustedInstaller, nadie más con
+  escritura). El directorio de pruebas bajo `os.tmpdir()` no se comprueba allí:
+  el arnés debe crearlo con una ACL privada.
 - Windows no permite sincronizar el directorio desde Node: el renombrado no
   sobrevive con certeza a un corte de energía, solo a una caída del proceso.
   La recuperación es conservadora (ver abajo).
@@ -226,7 +232,13 @@ dispositivos sintéticos `sim:<número>`.
    comprobar, en el reloj monótono, el lease de la respuesta de renew (no el de
    start) y el vencimiento del trabajo: si el menor de los dos venció o le quedan
    menos de 2 s mientras se publicaba `sending`, no se envía y se informa `fail`
-   con `definitelyNotSent`. Solo `definitelyNotSent` da lugar a `fail` con
+   con `definitelyNotSent`. `sendRaw` tiene plazo (T8a): a los 10 s el agente
+   aborta el `signal` que recibe el adaptador y a los 11 s deja de esperar
+   (dentro del drenaje de 15 s). Sin respuesta a los 11 s el resultado es
+   `uncertain`: los bytes pudieron salir. Solo el adaptador puede probar que no
+   salió ningún byte: ante el aborto responde `definitelyNotSent` si no empezó a
+   enviar y `unknown` si pudo haber enviado algo; nunca `definitelyNotSent`
+   después de que pudo salir un byte. Solo `definitelyNotSent` da lugar a `fail` con
    `TRANSPORT_PRE_SEND`; el backend decide `queued` o `failed`, también si llega
    después de que su barrido dejó el trabajo `uncertain` por lease vencido
    (no envío tardío de BE04, mismo intento, dentro de
@@ -247,7 +259,7 @@ en disco antes de la llamada que la sigue.
 |---|---|---|---|
 | `claim` | claim (con `requestId`) | No | 204 o snapshot vencido: termina. 401/403/404/409/422, snapshot inválido o intento ya terminado: se descarta. Respuesta perdida: se repite el mismo `requestId`. Cambio de titularidad o sesión: se descarta. Nunca `uncertain` ni `quarantined`. |
 | `starting` | start y renew | No | Start rechazado o 401/403: se descarta. Cualquier otra interrupción (respuesta perdida, lease inválido, titularidad perdida, caída del proceso, 409 al renovar, generación nueva): recibo `fail` con `definitelyNotSent`. Excepción: sin flush de directorio y tras una parada no limpia, se trata como `sending` (X2). Nunca `quarantined`. |
-| `sending` | la única llamada al simulador | Sí, desde aquí | Lease, vencimiento o titularidad vencidos antes de llamar: `fail` con `definitelyNotSent`. Resultado `accepted`: `ack`; `definitelyNotSent`: `fail`; otro resultado, excepción o caída: `uncertain`. |
+| `sending` | la única llamada al simulador | Sí, desde aquí | Lease, vencimiento o titularidad vencidos antes de llamar: `fail` con `definitelyNotSent`. Resultado `accepted`: `ack`; `definitelyNotSent` (también el del adaptador ante el aborto de los 10 s): `fail`; otro resultado, excepción, caída o sin respuesta a los 11 s: `uncertain`. |
 | `receipt` | `ack`, `fail` o `uncertain` | Según el resultado guardado | 200 `simulated`, `queued` o `failed`: termina. 200 `uncertain` (también a un `fail`: BE04 guarda un no envío tardío fuera de `PRINTING_LATE_NOT_SENT_WINDOW_MS` solo como evidencia): pasa a `uncertain`, registrado pero bloqueado hasta la resolución humana. Respuesta perdida: se repite el mismo recibo, aunque la impresora no esté lista, no aparezca, aparezca offline/deshabilitada o con otra generación (AC10, R1-002). 401/403/404/409/422: un `fail` se descarta; cualquier otro resultado pasa a `quarantined`. Cambio real de titularidad de un recibo que no es `fail`: `quarantined`. |
 | `uncertain` | — | Quizás | Bloqueo persistente: BE04 tiene el trabajo `uncertain` para este intento. Solo lo libera la regla de resolución. |
 | `quarantined` | — | Quizás | Bloqueo persistente: intento posiblemente enviado cuya titularidad cambió o no se puede verificar (sesión nueva, la serie bajo otra impresora, otra serie en el puerto, serie ambigua o en conflicto, rechazo del recibo, revocación o nuevo vínculo). Solo lo libera la regla de resolución. |
@@ -304,14 +316,20 @@ conecta al log del servicio). Eventos: `attempt.claim` (`http`, `status`),
 `attempt.start`, `attempt.send` (`outcome`), `attempt.receipt` (`action`,
 `http` o `status`), `attempt.veto` (`reason`: `expired`, `lease`, `deadline` u
 `ownership`), `attempt.backoff`, `attempt.drop`, `attempt.quarantine`,
-`inventory.sequence` (`count`: el salto de secuencia tras un 409 al inventario),
+`inventory.sequence` (`reason`: `stale` o `fallback`; `count`: la secuencia
+guardada tras un 409 al inventario), `environment.gate` (`reason`: `allowed`,
+`unknown` o `notAllowed`; `environment`: el `ENVIRONMENT_ID` del backend),
 `journal.quarantine` y `journal.drop` (`reason`: `session`, `device`,
 `ambiguous` o `generation`), `journal.release`, `journal.recover` y
 `journal.error` (`code`). Solo pasan los campos `env`, `printerId`, `jobId`,
 `attemptId`, `phase`, `action`, `status`, `outcome`, `reason`, `errorCode`,
-`http`, `count` y `code`, con números, booleanos o textos de identificador de
-hasta 40 caracteres: nunca el ZPL, la credencial, el token del claim ni el
-código de vínculo (un token de 43 caracteres no entra). Un `logger` que falla
-no cambia el intento.
+`http`, `count`, `code` y `environment`, con números, booleanos o textos de
+identificador de hasta 40 caracteres: nunca el ZPL, la credencial, el token del
+claim ni el código de vínculo (un token de 43 caracteres no entra). `level` solo
+puede ser `info`, `warn` o `error` y `event` tiene la forma `grupo.nombre`; otro
+valor descarta el evento. Cada entrada es un objeto plano que se clona y se
+serializa a JSON sin pérdida; `toPort(port)` la reenvía por `postMessage`
+(T8b, [agent-config.md](agent-config.md#logs-hacia-el-hilo-principal)). Un
+`logger` que falla no cambia el intento.
 
 Validación: `node --test tests/*.test.js` y `npm run test-parser`.

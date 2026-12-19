@@ -8,15 +8,10 @@ const { createDiscovery } = require('./discovery');
 const { scriptedTransport, loopbackTransport, trustedTransport, isLoopback } = require('./simulation-transport');
 const { settled } = require('./resolution');
 const { createLog } = require('./log');
+const { validOrigin } = require('./config');
+const { isJournal } = require('./journal');
 
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
-
-function validOrigin(origin) {
-  try {
-    const url = new URL(origin);
-    return url.protocol === 'https:' && url.origin === origin && !url.hostname.endsWith('.');
-  } catch { return false; }
-}
 
 function testOrigin(origin) {
   if (!validOrigin(origin)) return false;
@@ -128,18 +123,28 @@ function makeStore(fixtures, journal, latency) {
   return handle;
 }
 
-// Sequence jump after a 409 to discover (see update).
+// Sequence jump after a 409 to discover without a code (see update).
 const resync = 1000;
 
 // `trainingPhysicalEnabled` mirrors TRAINING_PHYSICAL_ENABLED: only `true`, on a
 // PC without production ever, lets training reach a physical adapter (A-029).
+// T8a real path (runtime.js): a `journal` from openJournal, the simulator and
+// `simulatorAllowedEnvironments`. Any store and transport, any HTTPS origin,
+// behind the L58-2 gate: inventory, attempts and resolution run only while the
+// last heartbeat named an allowed backend environment (environmentId).
 function createAgent({ origins, store = windowsStore, request = globalThis.fetch, hostname, discovery, logger,
-  trainingPhysicalEnabled = false }) {
+  trainingPhysicalEnabled = false, journal: configured, simulatorAllowedEnvironments: allowed }) {
   const log = createLog(logger);
   const profiles = Object.entries(origins || {}).filter(([name]) => ['production', 'training'].includes(name));
   const simulation = discovery?.mode === 'simulator' ? { mode: 'simulator', adapter: discovery.adapter } : null;
   const synthetic = simulationStores.get(store);
-  if (simulation || synthetic || isLoopback(request)) {
+  const real = configured !== undefined;
+  if (real) {
+    if (!isJournal(configured) || synthetic || !simulation || !Array.isArray(allowed)) {
+      throw new TypeError('El agente real requiere diario, simulador y entornos permitidos.');
+    }
+    for (const [env, origin] of profiles) configured.initialize({ env, origin, installationId: configured.installationId });
+  } else if (simulation || synthetic || isLoopback(request)) {
     if (!synthetic || request === globalThis.fetch || !trustedTransport(request, profiles) ||
       !profiles.every(([, origin]) => testOrigin(origin))) {
       throw new TypeError('La simulación requiere un entorno de prueba aislado.');
@@ -147,7 +152,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     store = synthetic;
     hostname = 'simulator';
   }
-  const journal = synthetic?.journal;
+  const journal = real ? configured : synthetic?.journal;
   journal?.attach(log);
   const processors = new Map();
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
@@ -168,6 +173,10 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     let session;
     let rejected;
     let profile;
+    // L58-2: the backend environment named by the last online heartbeat.
+    let environment = null;
+    let gate;
+    const allowedHere = () => !real || (environment !== null && allowed.includes(environment));
     const retry = backoff();
     const resolution = backoff();
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
@@ -245,8 +254,9 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       if (!validSession(registration)) return 'blocked';
 
       // Reserve the sequence before IO, credential included. Gaps are safe.
-      // Without a report due nothing is written.
-      const due = inventory.due();
+      // Without a report due nothing is written. L58-2: only after a heartbeat
+      // named an allowed environment (so not in the first cycle of a process).
+      const due = allowedHere() && inventory.due();
       if (due) {
         marker.sequence = (marker.sequence ?? 0) + 1;
         await store.write(env, { ...marker, registration });
@@ -254,21 +264,25 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       session = registration;
       const state = await heartbeat(registration);
       if (state === 'relink') return reject('heartbeat');
-      let result = due && state === 'online' && !shutdown
+      if (real && state === 'online') {
+        const reason = environment === null ? 'unknown' : allowedHere() ? 'allowed' : 'notAllowed';
+        if (reason !== gate) log(reason === 'allowed' ? 'info' : 'warn', 'environment.gate', { env, reason, environment });
+        gate = reason;
+      }
+      let result = due && state === 'online' && !shutdown && allowedHere()
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return reject('discover');
       // JD-A X3: a sequence reservation lost to a power cut (non-durable write)
-      // repeats a sequence BE-03 already saw. Its 409 right after a heartbeat of
-      // this very generation is a sequence conflict, not a rejection: jump
-      // forward (gaps are allowed) and report again; the credential stays.
-      // Another registration revokes this credential: 401 on the next request.
-      if (result === 'sequence') {
-        log('warn', 'inventory.sequence', { env, count: resync });
-        marker.sequence = Math.min(marker.sequence + resync, Number.MAX_SAFE_INTEGER);
+      // repeats a sequence BE-03 already saw: not a rejection. Continue after
+      // its lastSequence (gaps are allowed); the credential stays.
+      if (result?.stale !== undefined) {
+        const last = result.stale ?? marker.sequence + resync;
+        marker.sequence = Math.min(Math.max(marker.sequence, last), Number.MAX_SAFE_INTEGER);
+        log('warn', 'inventory.sequence', { env, reason: result.stale === null ? 'fallback' : 'stale', count: marker.sequence });
         result = null;
         await store.write(env, { ...marker, registration });
       } else if (result) journal?.quarantine(env, result.observed);
-      if (state === 'online' && !shutdown && await resolve(registration) === 'relink') return reject('attempts');
+      if (state === 'online' && !shutdown && allowedHere() && await resolve(registration) === 'relink') return reject('attempts');
       if (!shutdown) inventory.publish(result);
       if (state === 'offline') retry.fail();
       return state;
@@ -298,15 +312,23 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       else resolution.fail();
     }
 
+    // T8a: `environmentId` (string or null) is the backend's ENVIRONMENT_ID;
+    // a heartbeat without it (API 0b87754) leaves the environment unknown.
     async function heartbeat({ agentToken, sessionGeneration }) {
+      environment = null;
       try {
         const response = await post('heartbeat', { version, sessionGeneration }, agentToken);
         if (response.status === 200) {
           const data = await json(response);
           if (!Number.isSafeInteger(data?.sessionGeneration) || data.sessionGeneration < 1) return 'offline';
           if (data.sessionGeneration === sessionGeneration) {
+            const { environmentId = null } = data;
             if (typeof data.lastHeartbeatAt !== 'string' || !Number.isFinite(Date.parse(data.lastHeartbeatAt))
-              || Object.keys(data).length !== 2) return 'offline';
+              || Object.keys(data).length !== 2 + ('environmentId' in data)
+              || (environmentId !== null && (typeof environmentId !== 'string' || environmentId.length > 128))) {
+              return 'offline';
+            }
+            environment = environmentId;
             retry.reset();
             return 'online';
           }
@@ -349,7 +371,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     if (journal && simulation) processors.set(env, (printerId, canStart, simulated) => {
       // X5: a deferred cycle admits no new attempt, so a heartbeat waits for
       // at most the attempts already running.
-      if (shutdown || running || deferred || duplicated) return 'blocked';
+      if (shutdown || running || deferred || duplicated || !allowedHere()) return 'blocked';
       const prior = journal.pending(env, printerId);
       if (vetoes >= 2 && !skew.ready() && (!prior || prior.phase === 'claim')) return 'clockSkew';
       processing++;

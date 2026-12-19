@@ -50,6 +50,27 @@ function outcome(result) {
 
 // A late `fail` outside BE04's window is kept as evidence and answered
 // `uncertain` (API 6423116): recorded, still blocked until a person resolves it.
+// T8a: a sendRaw that does not answer is aborted after 10 s and abandoned 1 s
+// later, inside the 15 s drain. An abandoned send is `uncertain` (null result):
+// only the adapter can prove that no byte left.
+const sendTimeout = 10000;
+const sendGrace = 1000;
+function transmit(adapter, nativeId, bytes) {
+  const controller = new AbortController();
+  let abort;
+  let cap;
+  return Promise.race([
+    adapter.sendRaw(nativeId, bytes, { signal: controller.signal }),
+    new Promise(resolve => {
+      abort = setTimeout(() => controller.abort(), sendTimeout);
+      cap = setTimeout(resolve, sendTimeout + sendGrace, null);
+    }),
+  ]).finally(() => {
+    clearTimeout(abort);
+    clearTimeout(cap);
+  });
+}
+
 const statuses = { ack: ['simulated', 'uncertain'], fail: ['queued', 'failed', 'uncertain'], uncertain: ['uncertain'] };
 const notSent = { outcome: 'definitelyNotSent' };
 const rejected = [401, 403, 404, 409, 422];
@@ -203,7 +224,7 @@ async function processAttempt({ env, origin, printerId, journal, registration, b
   }
   veto(false);
   let result;
-  try { result = await adapter.sendRaw(nativeId, Buffer.from(job.zplPayload)); } catch { /* ambiguous */ }
+  try { result = await transmit(adapter, nativeId, Buffer.from(job.zplPayload)); } catch { /* ambiguous */ }
   return report(result);
 }
 

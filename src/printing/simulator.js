@@ -5,12 +5,16 @@ const { createHash } = require('node:crypto');
  * @property {() => Promise<Array<{nativeId: string, serial: string, model: string,
  *   status: string, capabilities: string[], observedAt: string}>>} discover
  * @property {(nativeId: string) => Promise<string>} getStatus
- * @property {(nativeId: string, bytes: Uint8Array) => Promise<{
+ * @property {(nativeId: string, bytes: Uint8Array, options?: {signal?: AbortSignal}) => Promise<{
  *   outcome: 'accepted'|'definitelyNotSent'|'unknown',
  *   error: {code: string, message: string}|null,
  *   evidence: {simulated: boolean, byteCount: number, sha256: string}
  * }>} sendRaw
  * @property {() => Promise<void>} close
+ *
+ * sendRaw timeout (T8a): the agent aborts `signal` after 10 s and stops waiting
+ * 1 s later (reported `uncertain`). On abort an adapter answers
+ * `definitelyNotSent` only if no byte left; once any may have, `unknown`.
  */
 
 const simulators = new WeakSet();
@@ -21,6 +25,9 @@ const transportErrors = new Map([
 	['partial', { code: 'PARTIAL_SEND', message: 'Envío parcial.' }],
 	['ackLost', { code: 'ACK_LOST', message: 'Confirmación perdida.' }],
 ]);
+// A transport that never answers: `hang` after bytes left, `hangPreSend` before
+// any did (both answer the abort), `stuck` ignores the abort.
+const hanging = new Set(['hang', 'hangPreSend', 'stuck']);
 
 /**
  * @returns {PrinterAdapter & {
@@ -31,7 +38,7 @@ function createSimulator({ faults = [], devices } = {}) {
 	// Discovery fixtures are data, never a user-supplied implementation.
 	const snapshot = structuredClone(devices);
 	const pending = [...faults];
-	if (pending.some(fault => !transportErrors.has(fault))) {
+	if (pending.some(fault => !transportErrors.has(fault) && !hanging.has(fault))) {
 		throw new TypeError('Fallo de simulación desconocido.');
 	}
 
@@ -88,7 +95,7 @@ function createSimulator({ faults = [], devices } = {}) {
 			return status(id);
 		},
 
-		async sendRaw(id, bytes) {
+		async sendRaw(id, bytes, { signal } = {}) {
 			checkOpen();
 			if (!(bytes instanceof Uint8Array) || !bytes.byteLength) {
 				throw new TypeError('Se requieren bytes no vacíos.');
@@ -109,6 +116,16 @@ function createSimulator({ faults = [], devices } = {}) {
 
 			const fault = pending.shift();
 			if (!fault) return { outcome: 'accepted', error: null, evidence };
+			if (hanging.has(fault)) {
+				return new Promise(resolve => {
+					if (fault === 'stuck') return;
+					const answer = () => resolve(fault === 'hang'
+						? { outcome: 'unknown', error: { ...transportErrors.get('timeout') }, evidence }
+						: { outcome: 'definitelyNotSent', error: { ...transportErrors.get('preSend') }, evidence });
+					if (signal?.aborted) answer();
+					else signal?.addEventListener('abort', answer, { once: true });
+				});
+			}
 			// Solo un fallo anterior al transporte prueba que no se enviaron bytes.
 			return {
 				outcome: fault === 'preSend' ? 'definitelyNotSent' : 'unknown',

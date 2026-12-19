@@ -106,6 +106,13 @@ function acquire(dir, key) {
   };
 }
 
+function probeSafely(probe, dir) {
+  try { return probe(dir) === true; } catch { return false; }
+}
+
+// Only journals opened here are accepted by the real path of createAgent.
+const journals = new WeakSet();
+
 // Only synthetic profiles in a private, caller-owned temporary directory.
 // One authenticated snapshot covers identity, sequence fences and all proofs:
 // neither a token nor a single attempt can be transplanted independently.
@@ -114,15 +121,23 @@ function acquire(dir, key) {
 // After a stop without the clean mark, such a `starting` is possibly sent.
 // L48: `durable: true` on Windows is refused before any IO (it would retry the
 // impossible directory fsync and close); only a test may inject `flushDirectory`.
-function openJournal({ directory, key, durable = process.platform !== 'win32', flushDirectory = syncDirectory }) {
-  if (durable && process.platform === 'win32' && flushDirectory === syncDirectory) {
+// T8a: `configured: true` (the real path, docs/agent-config.md) lifts the
+// tmpdir rule for that directory. POSIX keeps the owner/mode checks; Windows
+// has neither, so `probe(dir)` must return exactly true (its ACL check: owner
+// SYSTEM or Administrators, no write for anyone else) or nothing opens.
+function openJournal({ directory, key, platform = process.platform, durable = platform !== 'win32',
+  flushDirectory = syncDirectory, configured = false, probe }) {
+  const windows = platform === 'win32';
+  if (durable && windows && flushDirectory === syncDirectory) {
     throw Error('Diario durable no disponible en Windows.');
   }
   const dir = fs.realpathSync(directory);
   const flush = () => durable && flushDirectory(dir);
   const stat = fs.lstatSync(directory);
-  if (dirname(dir) !== fs.realpathSync(tmpdir()) || !stat.isDirectory() ||
-      (process.getuid && (stat.uid !== process.getuid() || stat.mode & 0o077)) ||
+  const placed = configured === true ? !windows || (typeof probe === 'function' && probeSafely(probe, dir))
+    : dirname(dir) === fs.realpathSync(tmpdir());
+  if (!placed || !stat.isDirectory() ||
+      (!windows && (stat.uid !== process.getuid() || stat.mode & 0o077)) ||
       !Buffer.isBuffer(key) || key.length !== 32) throw Error('Diario simulado inválido.');
   const path = join(dir, 'simulation.sealed');
   const secret = Buffer.from(key);
@@ -256,7 +271,7 @@ function openJournal({ directory, key, durable = process.platform !== 'win32', f
     return saved;
   }
 
-  return {
+  const journal = {
     close, check, quarantine, write,
     installationId: state.installationId,
     attach(logger) {
@@ -349,6 +364,8 @@ function openJournal({ directory, key, durable = process.platform !== 'win32', f
       return status;
     },
   };
+  journals.add(journal);
+  return journal;
 }
 
-module.exports = { openJournal, unsent };
+module.exports = { openJournal, unsent, isJournal: value => journals.has(value) };

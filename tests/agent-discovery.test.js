@@ -335,20 +335,54 @@ test('stale, oversized, incomplete or ambiguous acknowledgements invalidate prio
 });
 
 // JD-A X3: after a power cut the sequence reservation may be lost and an old
-// sequence repeated. BE-03's 409 right after a valid heartbeat is that sequence
-// conflict: jump 1000 forward and report again, keeping the credential (L38).
-test('discover 409 after a valid heartbeat resyncs the sequence without a relink', async () => {
+// sequence repeated. API 0b87754 answers 409 INVENTORY_SEQUENCE_STALE with
+// lastSequence: continue after it, keeping the credential (L38).
+test('discover 409 INVENTORY_SEQUENCE_STALE continues after lastSequence without a relink', async () => {
   const devices = [ready];
-  const f = fixture({ production }, { production: [{ status: 409 }, { body: ack({ sessionGeneration: 7, sequence: 1002, devices }) }] });
+  const stale = { status: 409, body: { code: 'INVENTORY_SEQUENCE_STALE', message: 'm', requestId: randomUUID(), lastSequence: 41 } };
+  const f = fixture({ production }, { production: [stale, { body: ack({ sessionGeneration: 7, sequence: 42, devices }) }] });
   const agent = f.agent();
   assert.deepEqual(await agent.tick(), online);
   assert.equal(agent.bindings('production').size, 0);
-  assert.deepEqual(f.store.status('production'), { sequence: 1001, linked: true });
+  assert.deepEqual(f.store.status('production'), { sequence: 41, linked: true });
   assert.deepEqual(await agent.tick(), online);
   assert.equal(agent.bindings('production').size, 1);
-  assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 1002]);
-  assert.deepEqual(f.store.status('production'), { sequence: 1002, linked: true });
+  assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 42]);
+  assert.deepEqual(f.store.status('production'), { sequence: 42, linked: true });
 });
+
+// A session or generation conflict keeps the relink rule (credential erased).
+test('discover 409 CONFLICT relinks', async () => {
+  const conflict = { status: 409, body: { code: 'CONFLICT', message: 'm', requestId: randomUUID() } };
+  const f = fixture({ production }, { production: [conflict] });
+  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
+  assert.deepEqual(f.store.status('production'), { sequence: 1, linked: false });
+  assert.deepEqual(await f.agent().tick(), { production: 'relink' });
+  assert.equal(f.reports.length, 1);
+});
+
+// Fallback, only without any code (no API answers so; a proxy might): jump
+// 1000 forward like U6, keeping the credential.
+for (const [name, reply] of [['no body', { status: 409 }], ['a body without code', { status: 409, body: { message: 'm' } }]]) {
+  test(`discover 409 with ${name} jumps 1000 without a relink`, async () => {
+    const f = fixture({ production }, { production: [reply, { body: ack({ sessionGeneration: 7, sequence: 1002, devices: [ready] }) }] });
+    const agent = f.agent();
+    assert.deepEqual(await agent.tick(), online);
+    assert.deepEqual(f.store.status('production'), { sequence: 1001, linked: true });
+    assert.deepEqual(await agent.tick(), online);
+    assert.deepEqual(f.reports.map(r => r.data.sequence), [1, 1002]);
+  });
+}
+
+// Another code, or a stale reply without a usable lastSequence: transient, nothing written.
+for (const body of [{ code: 'OTHER' }, { code: 'INVENTORY_SEQUENCE_STALE' }, { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: -1 },
+  { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: '41' }, { code: 'INVENTORY_SEQUENCE_STALE', lastSequence: 2 ** 53 }]) {
+  test(`discover 409 ${JSON.stringify(body)} is transient: no jump, no relink`, async () => {
+    const f = fixture({ production }, { production: [{ status: 409, body }] });
+    assert.deepEqual(await f.agent().tick(), online);
+    assert.deepEqual(f.store.status('production'), { sequence: 1, linked: true });
+  });
+}
 
 for (const status of [401, 403]) {
   test(`discover ${status} leaves a durable relink fence`, async () => {

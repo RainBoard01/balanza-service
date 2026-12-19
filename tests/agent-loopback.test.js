@@ -48,7 +48,9 @@ async function backend(t, code, sessionGeneration) {
     }
     if (req.url !== '/api/print-agents/discover') return reply(404, {});
     state.sequences.push(body.sequence);
-    if (body.sequence <= state.last) return conflict();
+    if (body.sequence <= state.last) {
+      return reply(409, { code: 'INVENTORY_SEQUENCE_STALE', message: 'm', requestId: randomUUID(), lastSequence: state.last });
+    }
     state.last = body.sequence;
     const devices = body.devices.map(({ nativeId }) => ({ nativeId, printerId, bindingGeneration: 1 }));
     reply(200, { sessionGeneration, sequence: body.sequence, devices });
@@ -88,7 +90,7 @@ test('two TLS backends register once, resume, resync a used sequence and fence a
   const resumed = agent();
   assert.deepEqual(await resumed.tick(), online);
   // JD-A X3: BE-03 already saw this sequence (a reservation lost to a power
-  // cut). Its 409 is no rejection: the agent jumps forward and reports again.
+  // cut). Its 409 INVENTORY_SEQUENCE_STALE is no rejection: the agent continues after lastSequence.
   prod.last = 3;
   assert.deepEqual(await resumed.tick(), online);
   assert.equal(resumed.bindings('production').size, 0);
@@ -96,12 +98,12 @@ test('two TLS backends register once, resume, resync a used sequence and fence a
   assert.deepEqual(await resumed.tick(), { production: 'online', training: 'relink' });
   assert.deepEqual([...resumed.bindings('production').keys()], [prod.printerId]);
   assert.equal(resumed.bindings('training').size, 0);
-  assert.deepEqual(prod.sequences, [1, 2, 3, 1004]);
+  assert.deepEqual(prod.sequences, [1, 2, 3, 4]);
   assert.deepEqual(training.sequences, [1, 2, 3]);
   await resumed.stop();
   const counts = [prod.calls.length, training.calls.length];
   assert.deepEqual(await agent().tick(), { production: 'online', training: 'relink' });
-  assert.deepEqual(prod.sequences, [1, 2, 3, 1004, 1005]);
+  assert.deepEqual(prod.sequences, [1, 2, 3, 4, 5]);
   counts[0] += 2;
   assert.deepEqual([prod.calls.length, training.calls.length], counts);
 });

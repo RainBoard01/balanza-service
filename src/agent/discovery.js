@@ -54,6 +54,18 @@ function resolveBindings(report, response, uuid) {
   return { bindings, observed };
 }
 
+// API 0b87754: a used or older sequence is 409 INVENTORY_SEQUENCE_STALE with
+// lastSequence (continue after it); a session/generation conflict is 409
+// CONFLICT (relink). Without any code (no API answers so) fall back to the U6
+// jump (`stale: null`). Anything else is transient.
+function conflict(body) {
+  if (body?.code === 'CONFLICT') return 'relink';
+  const last = body?.lastSequence;
+  if (body?.code === 'INVENTORY_SEQUENCE_STALE' && Number.isSafeInteger(last) && last >= 0) return { stale: last };
+  if (body?.code === undefined) return { stale: null };
+  throw Error('Reporte no confirmado.');
+}
+
 function createDiscovery(config, { post, json, uuid, backoff }) {
   const adapter = config?.mode === 'simulator' && isSimulator(config.adapter) ? config.adapter : null;
   const retry = backoff();
@@ -66,12 +78,10 @@ function createDiscovery(config, { post, json, uuid, backoff }) {
       const body = { sessionGeneration, sequence, devices };
       check(Buffer.byteLength(JSON.stringify(body)) <= 65536);
       const response = await post('discover', body, agentToken);
+      if (response.status === 409) return conflict(await json(response).catch(() => null));
       if (response.status !== 200) {
         response.body?.cancel().catch(() => {});
         if ([401, 403].includes(response.status)) return 'relink';
-        // BE-03 answers the same 409 CONFLICT for a used sequence and a wrong
-        // generation; the heartbeat just confirmed the generation (see update).
-        if (response.status === 409) return 'sequence';
         throw Error('Reporte no confirmado.');
       }
       const result = resolveBindings(body, await json(response, 65536), uuid);

@@ -105,6 +105,21 @@ function Save-File($file, $bytes, $replace) {
     }
 }
 
+# T8a: the 32-byte journal key, sealed with DPAPI like the profiles (never in
+# plaintext on disk). Created once; the same key is returned afterwards.
+function Get-JournalKey($file) {
+    Add-Type -AssemblyName System.Security
+    $entropy = [Text.Encoding]::UTF8.GetBytes('TrazamarAgent:journal')
+    $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+    if (Find-File $file) {
+        return ,[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($file), $entropy, $scope)
+    }
+    $key = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
+    Save-File $file ([Security.Cryptography.ProtectedData]::Protect($key, $entropy, $scope)) $false
+    return ,$key
+}
+
 function Assert-FixedVolume($drive) {
     if (-not $drive.IsReady -or $drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'volume' }
 }
@@ -118,6 +133,15 @@ function Execute($request) {
     $directory = Get-Item -LiteralPath $root -Force
     if (!$directory.PSIsContainer) { throw 'directory' }
     Assert-Private $directory
+    if ($request.operation -eq 'journal') {
+        # Created inside the private root, so it inherits its protected DACL;
+        # Node checks the directory ACL again right before opening it.
+        $journal = Join-Path $root 'journal'
+        if (!(Test-Path -LiteralPath $journal)) { [void](New-Item -ItemType Directory -Path $journal) }
+        $key = Get-JournalKey (Join-Path $root 'journal.dpapi')
+        try { return @{ directory = $journal; key = [Convert]::ToBase64String($key) } }
+        finally { [Array]::Clear($key, 0, $key.Length) }
+    }
     if ($request.operation -eq 'identity') {
         $file = Join-Path $root 'installation.uuid'
         if (!(Find-File $file)) {
