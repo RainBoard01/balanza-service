@@ -2,9 +2,12 @@
 
 const { request: httpsRequest } = require('node:https');
 const { X509Certificate } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 
 // A wrapper, bound function or proxy cannot inherit a transport's authority.
 const transports = new WeakMap();
+const agents = /^\/api\/print-agents\/(register|heartbeat|discover)$/;
+const jobs = /^\/api\/print-jobs\/(claim|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/(start|renew|ack|fail|uncertain))$/;
 
 function trustedTransport(request, profiles) {
   const targets = transports.get(request);
@@ -32,11 +35,19 @@ function scriptedTransport(fixtures) {
       options.body = body;
       history.push({ url, options, data: JSON.parse(body) });
     } else {
-      history.push({ url, options });
+      const entry = { url, options };
+      if (route === 'claim' && jobs.test(pathname)) {
+        const { requestId } = JSON.parse(body);
+        if (typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId)) entry.requestId = requestId;
+      }
+      history.push(entry);
     }
     if (history.length > 64) history.shift();
     const entries = profile?.[route];
     const reply = Array.isArray(entries) ? entries.shift() : entries;
+    if (reply?.expected && (!authenticated || !isDeepStrictEqual(reply.expected, JSON.parse(body)))) {
+      return new Response(null, { status: 422 });
+    }
     if (!reply || reply.lost) throw Error('Sin respuesta simulada.');
     const status = reply.status ?? 200;
     return reply.body === undefined ? new Response(null, { status }) : Response.json(reply.body, { status });
@@ -82,7 +93,7 @@ function loopbackTransport(origins, ca) {
     const endpoint = new URL(url);
     const target = targets.get(endpoint.origin);
     if (!target || url !== endpoint.origin + endpoint.pathname ||
-        !/^\/api\/print-agents\/(register|heartbeat|discover)$/.test(endpoint.pathname)) {
+        (!agents.test(endpoint.pathname) && !jobs.test(endpoint.pathname))) {
       throw new TypeError('Destino local inválido.');
     }
     // No DNS, shared agent, custom dispatcher or redirect handling. TLS stays verified.

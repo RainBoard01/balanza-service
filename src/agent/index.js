@@ -59,8 +59,17 @@ function backoff() {
 // instances retains the same installation, credential fence and counters.
 const simulationStores = new WeakMap();
 
-function simulationStore(fixtures) {
-  const installationId = randomUUID();
+function simulationStore(fixtures, options) {
+  const input = structuredClone(fixtures);
+  const journal = options && require('./journal').openJournal(options);
+  try { return makeStore(input, journal); } catch (error) {
+    journal?.close();
+    throw error;
+  }
+}
+
+function makeStore(fixtures, journal) {
+  const installationId = journal?.installationId ?? randomUUID();
   const profiles = new Map();
   const failures = new Map();
   const inbox = new Map();
@@ -71,9 +80,10 @@ function simulationStore(fixtures) {
     }
     inbox.set(env, { origin, code });
   }
-  for (const [env, fixture] of Object.entries(structuredClone(fixtures))) {
+  for (const [env, fixture] of Object.entries(fixtures)) {
     const { origin, registration, sequence, failWrite, code } = fixture;
-    profiles.set(env, { env, origin, installationId, registration, sequence });
+    const profile = { env, origin, installationId, registration, sequence };
+    profiles.set(env, journal ? journal.initialize(profile) : profile);
     failures.set(env, failWrite);
     if (code !== undefined) {
       if (registration) throw new TypeError('No se admite código junto a una sesión.');
@@ -83,11 +93,14 @@ function simulationStore(fixtures) {
   const handle = Object.freeze({
     status(env) {
       const profile = profiles.get(env);
-      return { sequence: structuredClone(profile?.sequence), linked: !!profile?.registration };
+      const status = { sequence: structuredClone(profile?.sequence), linked: !!profile?.registration };
+      return journal ? { ...status, installationId } : status;
     },
     relink,
+    ...(journal && { close: journal.close }),
   });
   simulationStores.set(handle, {
+    journal,
     identity: () => installationId,
     read: env => structuredClone(profiles.get(env)),
     take(env) {
@@ -98,7 +111,9 @@ function simulationStore(fixtures) {
     write(env, value) {
       const phase = value.registration ? 'restore' : 'reserve';
       if (failures.get(env) === phase) throw Error('Escritura simulada fallida.');
-      profiles.set(env, structuredClone(value));
+      const session = value.registration ?? profiles.get(env)?.registration;
+      const saved = journal ? journal.write(env, value, session) : structuredClone(value);
+      profiles.set(env, saved);
     },
   });
   return handle;
@@ -116,11 +131,15 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     store = synthetic;
     hostname = 'simulator';
   }
+  const journal = synthetic?.journal;
+  journal?.attach();
+  const processors = new Map();
   const duplicated = profiles.length === 2 && profiles[0][1] === profiles[1][1];
   const active = new Set();
   const inventories = new Map();
   let identity;
   let timer;
+  let pollTimer;
   let shutdown;
 
   function connection([env, origin]) {
@@ -129,11 +148,11 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
     const inventory = createDiscovery(simulation, { post, json, uuid, backoff });
     inventories.set(env, inventory);
 
-    function post(route, data, token) {
+    function post(route, data, token, group = 'print-agents') {
       const body = JSON.stringify(data);
       const headers = { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) };
       if (token) headers.Authorization = `Bearer ${token}`;
-      return request(`${origin}/api/print-agents/${route}`, {
+      return request(`${origin}/api/${group}/${route}`, {
         headers, body, method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
       });
     }
@@ -148,6 +167,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       if (!uuid(installationId)) return 'blocked';
       const saved = await store.read(env);
       if (saved && (saved.origin !== origin || saved.installationId !== installationId || saved.env !== env)) {
+        journal?.quarantine(env);
         return 'blocked';
       }
       const pending = await store.take(env);
@@ -161,6 +181,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
         if (pending.origin !== origin || typeof pending.code !== 'string' || !/^\d{8}$/.test(pending.code)) {
           return 'blocked';
         }
+        journal?.quarantine(env);
         // Commit the recovery state before the one operation we must never repeat.
         await store.write(env, marker);
         try {
@@ -174,6 +195,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
           registration = await json(response);
           if (!validSession(registration)) return 'relink';
           await store.write(env, { ...marker, registration });
+          if (journal) marker.sequence = store.read(env).sequence;
           inventory.reset();
         } catch { return 'relink'; }
       }
@@ -191,6 +213,7 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       const result = due && state === 'online' && !shutdown
         ? await inventory.report(registration, marker.sequence) : null;
       if (result === 'relink') return 'relink';
+      if (result) journal?.quarantine(env, result.owners, result.claimed);
       await store.write(env, { ...marker, registration });
       if (!shutdown) inventory.publish(result);
       // A failed restoration must expose the marker on the very next tick.
@@ -221,11 +244,63 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
       return 'relink';
     }
 
+    let processing = 0;
+    let requests = 0;
+    let held;
+    async function postAttempt(route, data, token) {
+      // As for heartbeat, remove the durable credential BEFORE authenticated
+      // IO. A crash or failed write after rejection cannot resurrect it.
+      const saved = held ?? store.read(env);
+      if (!saved?.registration || saved.registration.agentToken !== token) throw Error('Sesión inválida.');
+      // Concurrent serials share one credential fence. Only the last reply
+      // may restore it, and a rejection by any peer vetoes restoration.
+      if (!requests) {
+        const { installationId, sequence } = saved;
+        store.write(env, { env, origin, installationId, sequence });
+        held = saved;
+      }
+      requests++;
+      let response;
+      try {
+        response = await post(route, data, token, 'print-jobs');
+        return response;
+      } finally {
+        requests--;
+        if ([401, 403].includes(response?.status)) {
+          held = undefined;
+          inventory.publish(null);
+          journal.quarantine(env);
+        } else if (!requests && held) {
+          held = undefined;
+          store.write(env, saved);
+        }
+      }
+    }
+    if (journal && simulation) processors.set(env, (printerId, canStart) => {
+      if (shutdown || running || duplicated) return 'blocked';
+      processing++;
+      const work = require('./attempt').processAttempt({
+        env, origin, printerId, journal, adapter: simulation.adapter, json, uuid,
+        registration: (held ?? store.read(env))?.registration, bindings: inventory.bindings, canStart,
+        post: postAttempt,
+      }).catch(() => 'pending').finally(() => {
+        active.delete(work);
+        processing--;
+        if (shutdown && !processing) inventory.publish(null);
+      });
+      active.add(work);
+      return work;
+    });
+
     return () => {
+      if (processing) return [env, 'busy'];
       if (!retry.ready()) return [env, 'offline'];
       if (!running) {
         inventory.publish(null);
-        running = update().catch(() => 'blocked').finally(() => {
+        running = update().then(state => {
+          if (journal && state === 'relink') journal.quarantine(env);
+          return state;
+        }).catch(() => 'blocked').finally(() => {
           active.delete(running);
           running = undefined;
         });
@@ -236,22 +311,32 @@ function createAgent({ origins, store = windowsStore, request = globalThis.fetch
   }
 
   const connections = profiles.map(connection);
+  const scheduler = require('./scheduler').createScheduler({
+    journal, inventories, processors, stopping: () => !!shutdown,
+  });
   async function tick() {
     if (shutdown) return Object.fromEntries(profiles.map(([env]) => [env, 'blocked']));
     return Object.fromEntries(await Promise.all(connections.map(run => run())));
   }
   return {
     tick,
-    bindings(env) { return inventories.get(env)?.bindings() ?? new Map(); },
+    ...scheduler,
+    bindings(env) { return shutdown ? new Map() : inventories.get(env)?.bindings() ?? new Map(); },
     start() {
       if (shutdown && active.size) return tick();
       shutdown = undefined;
       if (!timer) timer = setInterval(tick, 10000);
-      return tick();
+      if (!processors.size || pollTimer) return tick();
+      pollTimer = setInterval(scheduler.poll, 15000);
+      return tick().then(async states => {
+        await scheduler.poll();
+        return states;
+      });
     },
     stop() {
       if (shutdown) return active.size ? shutdown : Promise.resolve(true);
-      for (const inventory of inventories.values()) inventory.publish(null);
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = undefined;
       clearInterval(timer);
       timer = undefined;
       let deadline;

@@ -35,6 +35,7 @@ function createSimulator({ faults = [], devices } = {}) {
 		throw new TypeError('Fallo de simulación desconocido.');
 	}
 
+	let sends = 0;
 	let connected = true;
 	let mediaReady = true;
 	let closed = false;
@@ -46,12 +47,18 @@ function createSimulator({ faults = [], devices } = {}) {
 	}
 
 	function status(id) {
-		if (id !== nativeId) return 'unknown';
+		if (snapshot !== undefined) {
+			if (!Array.isArray(snapshot) || typeof id !== 'string' || !/^sim:\d+$/.test(id)) return 'unknown';
+			const matches = snapshot.filter(device => device?.nativeId === id);
+			if (matches.length !== 1) return 'unknown';
+			if (matches[0].status !== 'ready') return matches[0].status === 'offline' ? 'offline' : 'unknown';
+		} else if (id !== nativeId) return 'unknown';
 		if (!connected) return 'offline';
 		return mediaReady ? 'ready' : 'error';
 	}
 
 	const adapter = {
+		sendCount: () => sends,
 		setConnected(value) {
 			checkOpen();
 			connected = value;
@@ -86,6 +93,7 @@ function createSimulator({ faults = [], devices } = {}) {
 			if (!(bytes instanceof Uint8Array) || !bytes.byteLength) {
 				throw new TypeError('Se requieren bytes no vacíos.');
 			}
+			sends++;
 			const evidence = {
 				simulated: true,
 				byteCount: bytes.byteLength,

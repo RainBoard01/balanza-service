@@ -100,6 +100,22 @@ test('two TLS backends register once, resume and fence ambiguous BE-03 conflicts
   assert.deepEqual([prod.calls.length, training.calls.length], counts);
 });
 
+test('verified loopback admits only the six BE04 job actions, not administrative operations', async t => {
+  const server = await backend(t, null, 1);
+  const request = loopbackTransport(server.origin, pem.cert);
+  const job = randomUUID();
+  const routes = ['claim', ...['start', 'renew', 'ack', 'fail', 'uncertain'].map(action => job + '/' + action)];
+  for (const route of routes) {
+    const response = await request(server.origin + '/api/print-jobs/' + route, {
+      headers: { 'Content-Length': '2' }, body: '{}',
+    });
+    assert.equal(response.status, 401);
+    await response.body.cancel();
+  }
+  await assert.rejects(request(server.origin + '/api/print-jobs/' + job + '/cancel', {}), TypeError);
+  assert.deepEqual(server.calls, routes.map(route => '/api/print-jobs/' + route));
+});
+
 test('untrusted certificate prevents HTTP and the code is not automatically retried', async t => {
   const prod = await backend(t, '00000001', 7);
   const agent = setup({ production: prod.origin }, loopbackTransport(prod.origin));
